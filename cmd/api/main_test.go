@@ -122,6 +122,7 @@ func TestBuildHandler_WiresRoutesHealth503(t *testing.T) {
 	}
 	for _, wantPath := range []string{
 		"/api/v1/auth/login",
+		"/api/v1/auth/logout",
 		"/api/v1/events",
 		"/api/v1/orders",
 		"/api/v1/webhooks/payment",

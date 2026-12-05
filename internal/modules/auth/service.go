@@ -66,6 +66,7 @@ type Service struct {
 	jwtSecret    []byte
 	limiter      RateLimiter
 	loginAcctMax int
+	blacklist    TokenBlacklist
 }
 
 // NewService constructs an auth Service.
@@ -81,6 +82,14 @@ func (s *Service) WithLoginRateLimiter(limiter RateLimiter, maxPerMinute int) *S
 	if s != nil {
 		s.limiter = limiter
 		s.loginAcctMax = maxPerMinute
+	}
+	return s
+}
+
+// WithTokenBlacklist attaches a fail-open JWT blacklist used to revoke logged-out tokens until expiry.
+func (s *Service) WithTokenBlacklist(bl TokenBlacklist) *Service {
+	if s != nil {
+		s.blacklist = bl
 	}
 	return s
 }
@@ -192,12 +201,35 @@ func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (*User, erro
 	return s.users.FindByID(ctx, userID)
 }
 
+// Logout revokes the caller's active JWT in the configured blacklist until its natural expiration.
+func (s *Service) Logout(ctx context.Context, actor shared.Actor) error {
+	if err := shared.ValidateServiceCall(ctx, "logging out user", s != nil); err != nil {
+		return err
+	}
+	if err := shared.ValidateAuthenticatedActor(actor); err != nil {
+		return err
+	}
+	if s.blacklist != nil && actor.TokenID != "" {
+		if ttl := time.Until(actor.TokenExpiresAt); ttl > 0 {
+			s.blacklist.Revoke(ctx, actor.TokenID, ttl)
+		}
+	}
+	return nil
+}
+
 // ParseJWT validates a bearer token and extracts the authenticated Actor.
-func (s *Service) ParseJWT(tokenStr string) (shared.Actor, error) {
+func (s *Service) ParseJWT(ctx context.Context, tokenStr string) (shared.Actor, error) {
 	if s == nil {
 		return shared.Actor{}, shared.NewDomainError(http.StatusUnauthorized, shared.ErrCodeUnauthorized, errMsgInvalidAuth)
 	}
-	return ParseJWT(s.jwtSecret, tokenStr)
+	actor, err := ParseJWT(s.jwtSecret, tokenStr)
+	if err != nil {
+		return shared.Actor{}, err
+	}
+	if s.blacklist != nil && actor.TokenID != "" && s.blacklist.IsRevoked(ctx, actor.TokenID) {
+		return shared.Actor{}, shared.NewDomainError(http.StatusUnauthorized, shared.ErrCodeUnauthorized, errMsgInvalidAuth)
+	}
+	return actor, nil
 }
 
 func (s *Service) hasJWTSecret() bool {

@@ -142,6 +142,37 @@ func (c *Client) Reset(ctx context.Context, key string) error {
 	return nil
 }
 
+// SetFlag writes a marker key best-effort with ttl, failing open if Redis is unavailable or unconfigured.
+func (c *Client) SetFlag(ctx context.Context, key string, ttl time.Duration) {
+	if !c.Enabled() || strings.TrimSpace(key) == "" || ttl <= 0 {
+		return
+	}
+
+	opCtx, cancel := c.withTimeout(ctx)
+	defer cancel()
+
+	if err := c.rdb.Set(opCtx, key, "1", ttl).Err(); err != nil {
+		c.logDegraded(opCtx, "redis flag set failed open", key, err)
+	}
+}
+
+// HasKey reports whether key exists in Redis, failing open (returning false) when unavailable or unconfigured.
+func (c *Client) HasKey(ctx context.Context, key string) bool {
+	if !c.Enabled() || strings.TrimSpace(key) == "" {
+		return false
+	}
+
+	opCtx, cancel := c.withTimeout(ctx)
+	defer cancel()
+
+	count, err := c.rdb.Exists(opCtx, key).Result()
+	if err != nil {
+		c.logDegraded(opCtx, "redis key lookup failed open", key, err)
+		return false
+	}
+	return count > 0
+}
+
 func toInt64(v any) (int64, bool) {
 	switch n := v.(type) {
 	case int64:

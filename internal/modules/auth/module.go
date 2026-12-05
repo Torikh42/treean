@@ -35,6 +35,14 @@ func NewModule(pool *pgxpool.Pool, cfg Config, limiter RateLimiter, logger *slog
 	}
 }
 
+// WithTokenBlacklist attaches Redis-backed JWT revocation on logout without requiring rate limiting enabled.
+func (m *Module) WithTokenBlacklist(store FlagStore) *Module {
+	if m != nil && m.service != nil && store != nil {
+		m.service.WithTokenBlacklist(NewRedisTokenBlacklist(store))
+	}
+	return m
+}
+
 // RegisterRoutes mounts auth endpoints onto the shared Huma API.
 func (m *Module) RegisterRoutes(api huma.API) {
 	if m == nil {

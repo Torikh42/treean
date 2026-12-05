@@ -27,7 +27,7 @@ type stubAuthenticator struct {
 	lastToken string
 }
 
-func (s *stubAuthenticator) ParseJWT(tokenStr string) (shared.Actor, error) {
+func (s *stubAuthenticator) ParseJWT(_ context.Context, tokenStr string) (shared.Actor, error) {
 	s.lastToken = tokenStr
 	if s.parseErr != nil {
 		return shared.Actor{}, s.parseErr

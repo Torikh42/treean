@@ -39,4 +39,13 @@ func registerRoutes(api huma.API, h *Handler) {
 		Tags:        []string{authTag},
 		Security:    server.BearerSecurity(),
 	}, h.Me)
+
+	huma.Register(api, huma.Operation{
+		OperationID: "logout-user",
+		Method:      http.MethodPost,
+		Path:        "/api/v1/auth/logout",
+		Summary:     "Revoke the current Bearer JWT until its natural expiration",
+		Tags:        []string{authTag},
+		Security:    server.BearerSecurity(),
+	}, h.Logout)
 }

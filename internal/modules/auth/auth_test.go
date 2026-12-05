@@ -223,7 +223,7 @@ func TestAuthService_GuardsAndValidation(t *testing.T) {
 	if _, err := nilSvc.GetProfile(ctx, uuid.New()); err == nil {
 		t.Fatal("expected nil GetProfile error")
 	}
-	if _, err := nilSvc.ParseJWT("tok"); err == nil {
+	if _, err := nilSvc.ParseJWT(ctx, "tok"); err == nil {
 		t.Fatal("expected nil ParseJWT error")
 	}
 
@@ -236,7 +236,7 @@ func TestAuthService_GuardsAndValidation(t *testing.T) {
 		if _, err := noSecret.Login(ctx, "a@b.com", "password1"); err == nil {
 			t.Fatal("expected missing secret Login error")
 		}
-		_, parseErr := noSecret.ParseJWT("tok")
+		_, parseErr := noSecret.ParseJWT(ctx, "tok")
 		assertDomainErr(t, parseErr, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
 	}
 
@@ -282,7 +282,7 @@ func TestAuthService_RegisterLoginAndProfileFlow(t *testing.T) {
 	if res.User.Email != "alice@event.local" || res.User.Name != "Alice Builder" {
 		t.Fatalf("unexpected user: %+v", res.User)
 	}
-	actor, err := svc.ParseJWT(res.AccessToken)
+	actor, err := svc.ParseJWT(t.Context(), res.AccessToken)
 	if err != nil {
 		t.Fatalf("ParseJWT failed: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestAuthService_ParseJWTRejectsInvalidTokens(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := svc.ParseJWT(tc.token)
+			_, err := svc.ParseJWT(t.Context(), tc.token)
 			assertDomainErr(t, err, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
 		})
 	}
@@ -471,5 +471,123 @@ func TestAuthModule_HTTPRoutesAndMeEndpoint(t *testing.T) {
 	r.ServeHTTP(meRec, meReq)
 	if meRec.Code != http.StatusOK {
 		t.Fatalf("/auth/me status = %d, want 200 (%s)", meRec.Code, meRec.Body.String())
+	}
+}
+
+type memoryFlagStore struct {
+	mu    sync.Mutex
+	flags map[string]time.Duration
+}
+
+func (m *memoryFlagStore) SetFlag(_ context.Context, key string, ttl time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.flags == nil {
+		m.flags = make(map[string]time.Duration)
+	}
+	m.flags[key] = ttl
+}
+
+func (m *memoryFlagStore) HasKey(_ context.Context, key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.flags[key]
+	return ok
+}
+
+func TestAuthService_JWTBlacklistAndLogout(t *testing.T) {
+	t.Parallel()
+
+	store := &memoryFlagStore{}
+	bl := NewRedisTokenBlacklist(store)
+	svc := NewService(newMockUserRepo(), "blacklist-secret").WithTokenBlacklist(bl)
+
+	u := &User{ID: uuid.New(), Email: "buyer@event.local", Role: shared.RoleBuyer}
+	tok, err := IssueJWT([]byte("blacklist-secret"), u, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueJWT: %v", err)
+	}
+
+	actor, err := svc.ParseJWT(t.Context(), tok)
+	if err != nil {
+		t.Fatalf("ParseJWT before logout failed: %v", err)
+	}
+	if actor.TokenID == "" || actor.TokenExpiresAt.IsZero() {
+		t.Fatalf("expected non-empty jti and exp on Actor, got %+v", actor)
+	}
+
+	if err := svc.Logout(t.Context(), actor); err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+	ttl, exists := store.flags[blacklistKeyPrefix+actor.TokenID]
+	if !exists || ttl <= 0 {
+		t.Fatalf("expected blacklisted key with positive TTL, got exists=%v ttl=%v", exists, ttl)
+	}
+
+	_, revokedErr := svc.ParseJWT(t.Context(), tok)
+	assertDomainErr(t, revokedErr, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
+
+	var nilBL *RedisTokenBlacklist
+	nilBL.Revoke(t.Context(), actor.TokenID, time.Minute)
+	if nilBL.IsRevoked(t.Context(), actor.TokenID) || bl.IsRevoked(t.Context(), "   ") {
+		t.Fatal("nil or blank IsRevoked unexpectedly returned true")
+	}
+}
+
+func TestAuthModule_LogoutEndpointRevokesToken(t *testing.T) {
+	t.Parallel()
+
+	repo := newMockUserRepo()
+	store := &memoryFlagStore{}
+	svc := NewService(repo, "logout-http-secret")
+	mod := (&Module{
+		service: svc,
+		handler: NewHandler(svc, nil),
+	}).WithTokenBlacklist(store)
+
+	r := server.NewRouter(server.RouterDeps{
+		Authenticator: mod.Authenticator(),
+		Modules:       []server.RouteRegistrar{mod},
+	})
+
+	unauthReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/logout", nil)
+	unauthRec := httptest.NewRecorder()
+	r.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated logout = %d, want 401", unauthRec.Code)
+	}
+
+	regReq := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"/api/v1/auth/register",
+		strings.NewReader(`{"email":"logout@event.local","name":"Logout User","password":"password123","role":"BUYER"}`),
+	)
+	regReq.Header.Set("Content-Type", "application/json")
+	regRec := httptest.NewRecorder()
+	r.ServeHTTP(regRec, regReq)
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register = (%d, %s)", regRec.Code, regRec.Body.String())
+	}
+
+	var authRes AuthResult
+	if err := json.Unmarshal(regRec.Body.Bytes(), &authRes); err != nil {
+		t.Fatalf("decode AuthResult: %v", err)
+	}
+
+	logoutReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/auth/logout", nil)
+	logoutReq.Header.Set("Authorization", "Bearer "+authRes.AccessToken)
+	logoutRec := httptest.NewRecorder()
+	r.ServeHTTP(logoutRec, logoutReq)
+	if logoutRec.Code != http.StatusOK || !strings.Contains(logoutRec.Body.String(), `"revoked":true`) {
+		t.Fatalf("logout = (%d, %s), want 200 revoked=true", logoutRec.Code, logoutRec.Body.String())
+	}
+
+	meReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/auth/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+authRes.AccessToken)
+	meRec := httptest.NewRecorder()
+	r.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusUnauthorized {
+		t.Fatalf("/auth/me after logout = %d, want 401 (%s)", meRec.Code, meRec.Body.String())
 	}
 }

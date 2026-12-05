@@ -37,6 +37,13 @@ type MeOutput struct {
 	Body *User
 }
 
+// LogoutOutput wraps the logout revocation acknowledgement payload.
+type LogoutOutput struct {
+	Body struct {
+		Revoked bool `json:"revoked" doc:"Indicates whether the caller token was accepted for revocation"`
+	}
+}
+
 // Handler handles registration, credential login, and profile endpoints.
 type Handler struct {
 	svc    *Service
@@ -82,4 +89,18 @@ func (h *Handler) Me(ctx context.Context, _ *struct{}) (*MeOutput, error) {
 		return nil, server.MapServiceError(ctx, h.logger, err)
 	}
 	return &MeOutput{Body: user}, nil
+}
+
+// Logout revokes the authenticated caller's current Bearer JWT until its natural expiration.
+func (h *Handler) Logout(ctx context.Context, _ *struct{}) (*LogoutOutput, error) {
+	actor, err := server.RequireActor(ctx)
+	if err != nil {
+		return nil, server.MapServiceError(ctx, h.logger, err)
+	}
+	if err := h.svc.Logout(ctx, actor); err != nil {
+		return nil, server.MapServiceError(ctx, h.logger, err)
+	}
+	out := &LogoutOutput{}
+	out.Body.Revoked = true
+	return out, nil
 }

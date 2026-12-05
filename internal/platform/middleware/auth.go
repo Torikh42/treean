@@ -24,7 +24,7 @@ const (
 
 // Authenticator verifies bearer JWT tokens.
 type Authenticator interface {
-	ParseJWT(tokenStr string) (shared.Actor, error)
+	ParseJWT(ctx context.Context, tokenStr string) (shared.Actor, error)
 }
 
 // ActorFromContext extracts the authenticated Actor stored by NewHumaAuthMiddleware.
@@ -66,7 +66,7 @@ func NewHumaAuthMiddleware(
 			writeAuthErr(api, ctx, http.StatusUnauthorized, "unauthorized: empty bearer token")
 			return
 		}
-		actor, err := auth.ParseJWT(tokenStr)
+		actor, err := auth.ParseJWT(ctx.Context(), tokenStr)
 		if err != nil {
 			writeAuthErr(api, ctx, http.StatusUnauthorized, "unauthorized: invalid or expired bearer token")
 			return
