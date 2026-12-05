@@ -385,7 +385,7 @@ type staticAuth struct {
 	actor shared.Actor
 }
 
-func (s staticAuth) ParseJWT(string) (shared.Actor, error) {
+func (s staticAuth) ParseJWT(context.Context, string) (shared.Actor, error) {
 	return s.actor, nil
 }
 

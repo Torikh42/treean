@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -20,9 +21,11 @@ const (
 
 // Actor identifies the authenticated caller attached to request context.
 type Actor struct {
-	ID    uuid.UUID
-	Email string
-	Role  Role
+	ID             uuid.UUID
+	Email          string
+	Role           Role
+	TokenID        string
+	TokenExpiresAt time.Time
 }
 
 // ValidateServiceCall verifies that a service receiver/dependency is ready and ctx is non-nil.

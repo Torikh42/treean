@@ -193,7 +193,7 @@ func (s *Service) GetProfile(ctx context.Context, userID uuid.UUID) (*User, erro
 }
 
 // ParseJWT validates a bearer token and extracts the authenticated Actor.
-func (s *Service) ParseJWT(tokenStr string) (shared.Actor, error) {
+func (s *Service) ParseJWT(_ context.Context, tokenStr string) (shared.Actor, error) {
 	if s == nil {
 		return shared.Actor{}, shared.NewDomainError(http.StatusUnauthorized, shared.ErrCodeUnauthorized, errMsgInvalidAuth)
 	}

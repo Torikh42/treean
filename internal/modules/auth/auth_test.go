@@ -223,7 +223,7 @@ func TestAuthService_GuardsAndValidation(t *testing.T) {
 	if _, err := nilSvc.GetProfile(ctx, uuid.New()); err == nil {
 		t.Fatal("expected nil GetProfile error")
 	}
-	if _, err := nilSvc.ParseJWT("tok"); err == nil {
+	if _, err := nilSvc.ParseJWT(ctx, "tok"); err == nil {
 		t.Fatal("expected nil ParseJWT error")
 	}
 
@@ -236,7 +236,7 @@ func TestAuthService_GuardsAndValidation(t *testing.T) {
 		if _, err := noSecret.Login(ctx, "a@b.com", "password1"); err == nil {
 			t.Fatal("expected missing secret Login error")
 		}
-		_, parseErr := noSecret.ParseJWT("tok")
+		_, parseErr := noSecret.ParseJWT(ctx, "tok")
 		assertDomainErr(t, parseErr, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
 	}
 
@@ -282,7 +282,7 @@ func TestAuthService_RegisterLoginAndProfileFlow(t *testing.T) {
 	if res.User.Email != "alice@event.local" || res.User.Name != "Alice Builder" {
 		t.Fatalf("unexpected user: %+v", res.User)
 	}
-	actor, err := svc.ParseJWT(res.AccessToken)
+	actor, err := svc.ParseJWT(t.Context(), res.AccessToken)
 	if err != nil {
 		t.Fatalf("ParseJWT failed: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestAuthService_ParseJWTRejectsInvalidTokens(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := svc.ParseJWT(tc.token)
+			_, err := svc.ParseJWT(t.Context(), tc.token)
 			assertDomainErr(t, err, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
 		})
 	}

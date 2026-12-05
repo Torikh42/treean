@@ -31,7 +31,7 @@ type fakeAuthenticator struct {
 	err   error
 }
 
-func (f fakeAuthenticator) ParseJWT(string) (shared.Actor, error) {
+func (f fakeAuthenticator) ParseJWT(context.Context, string) (shared.Actor, error) {
 	return f.actor, f.err
 }
 

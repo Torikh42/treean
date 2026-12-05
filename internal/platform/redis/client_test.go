@@ -106,6 +106,15 @@ func TestClient_ConsumeOnceFailOpenOnNilClient(t *testing.T) {
 	if err != nil || !firstUse {
 		t.Fatalf("non-positive TTL ConsumeOnce = (%v, %v), want fail-open (true, nil)", firstUse, err)
 	}
+	if nilClient.HasKey(ctx, "auth:blacklist:nil") {
+		t.Fatal("nil HasKey returned true, want fail-open false")
+	}
+	nilClient.SetFlag(ctx, "auth:blacklist:nil", time.Minute)
+	if unreachable.HasKey(ctx, "auth:blacklist:unreachable") || unreachable.HasKey(ctx, "   ") {
+		t.Fatal("unreachable or blank HasKey returned true, want fail-open false")
+	}
+	unreachable.SetFlag(ctx, "auth:blacklist:unreachable", time.Minute)
+	unreachable.SetFlag(ctx, "auth:blacklist:badttl", 0)
 }
 
 func TestClient_PeekAndResetFailOpenOnNilClient(t *testing.T) {
@@ -246,4 +255,18 @@ func TestClient_LiveRedisPeekAndReset(t *testing.T) {
 	}
 	assertLivePeekState(t, c, rlKey, 2, true)
 	assertLiveAllowOK(t, c, rlKey, 2)
+}
+
+func TestClient_LiveRedisFlagAndHasKey(t *testing.T) {
+	ctx := t.Context()
+	c := openLiveTestRedisClient(t)
+
+	key := "auth:blacklist:live:" + uuid.NewString()
+	if c.HasKey(ctx, key) {
+		t.Fatalf("HasKey(%q) = true before SetFlag, want false", key)
+	}
+	c.SetFlag(ctx, key, 10*time.Second)
+	if !c.HasKey(ctx, key) {
+		t.Fatalf("HasKey(%q) = false after SetFlag, want true", key)
+	}
 }
