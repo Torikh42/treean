@@ -4,6 +4,10 @@ Shared ubiquitous language for the **Treean** event ticketing platform, defining
 
 ## Core Actors & Access
 
+**Access Token**:
+A time-limited credential issued to a **User** upon authentication that carries their **Actor** identity, **Role**, and unique token identifier for request authorization.
+_Avoid_: Session, cookie, auth key
+
 **Actor**:
 An authenticated caller identified by ID, email, and **Role** within a request.
 _Avoid_: Session, identity, caller context
@@ -19,6 +23,10 @@ _Avoid_: Merchant, host, promoter
 **Role**:
 The authorization classification (`BUYER` or `ORGANIZER`) attached to a **User** and **Actor**.
 _Avoid_: Permission level, group
+
+**Token Revocation**:
+The explicit invalidation of an active **Access Token** upon logout so it cannot authorize subsequent requests before its natural expiration.
+_Avoid_: Session destruction, force expire, token wipe
 
 **User**:
 A registered **Buyer** or **Organizer** account persisted by the **Auth** module.
