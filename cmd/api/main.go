@@ -145,6 +145,9 @@ func buildApp(logger *slog.Logger, cfg config.Config, pool *pgxpool.Pool, redisC
 		JWTSecret:    cfg.JWTSecret,
 		LoginAcctMax: cfg.RateLimitLoginMax,
 	}, authLimiter, log)
+	if redisClient != nil {
+		authMod.WithTokenBlacklist(redisClient)
+	}
 
 	eventsMod := events.NewModule(pool, redisClient, cfg.EventCacheTTL, log)
 	ordersMod := orders.NewModule(pool, eventsMod.LookupClient(), eventsMod.CacheInvalidator(), log)

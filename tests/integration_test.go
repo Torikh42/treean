@@ -138,6 +138,9 @@ func setupTestEnvWithRateLimit(t *testing.T, policy middleware.RateLimitPolicy, 
 		JWTSecret:    cfg.JWTSecret,
 		LoginAcctMax: loginAcctMax,
 	}, authLimiter, logger)
+	if redisStore != nil {
+		authMod.WithTokenBlacklist(redisStore)
+	}
 
 	eventsMod := events.NewModule(pool, redisStore, cfg.EventCacheTTL, logger)
 	ordersMod := orders.NewModule(pool, eventsMod.LookupClient(), eventsMod.CacheInvalidator(), logger)
@@ -1040,6 +1043,15 @@ func TestIntegration_AuthMe_And_OrganizerEventsList(t *testing.T) {
 	me := mustUnmarshal[auth.User](t, meRaw)
 	if me.ID != buyer.User.ID || me.Role != shared.RoleBuyer {
 		t.Fatalf("unexpected /auth/me payload: %+v", me)
+	}
+	if env.redisRaw != nil {
+		logoutStatus, logoutRaw := mustJSON(t, env, "/api/v1/auth/logout", http.MethodPost, nil, bearerHeaders(buyer.AccessToken))
+		if logoutStatus != http.StatusOK || !bytes.Contains(logoutRaw, []byte(`"revoked":true`)) {
+			t.Fatalf("POST /api/v1/auth/logout = (%d, %s), want 200 revoked=true", logoutStatus, string(logoutRaw))
+		}
+		revokedStatus, revokedRaw := mustJSON(t, env, "/api/v1/auth/me", http.MethodGet, nil, bearerHeaders(buyer.AccessToken))
+		assertAPIError(t, revokedStatus, revokedRaw, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
+		buyer = registerIntegrationJWT(t, env, "buyer-reauth", "Buyer One", roleBuyer)
 	}
 
 	future := time.Now().UTC().Add(48 * time.Hour)

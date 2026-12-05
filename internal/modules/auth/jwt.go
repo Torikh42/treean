@@ -31,6 +31,7 @@ func IssueJWT(secret []byte, u *User, ttl time.Duration) (string, error) {
 	}
 	now := time.Now().UTC()
 	claims := jwt.MapClaims{
+		"jti":   uuid.NewString(),
 		"sub":   u.ID.String(),
 		"email": u.Email,
 		"role":  string(u.Role),
@@ -99,5 +100,19 @@ func extractActorFromClaims(rawClaims jwt.Claims) (shared.Actor, error) {
 	if rawEmail, hasEmail := claims["email"].(string); hasEmail {
 		emailStr = rawEmail
 	}
-	return shared.Actor{ID: uid, Email: emailStr, Role: role}, nil
+	var jtiStr string
+	if rawJTI, hasJTI := claims["jti"].(string); hasJTI {
+		jtiStr = strings.TrimSpace(rawJTI)
+	}
+	var expTime time.Time
+	if expNumeric, expErr := claims.GetExpirationTime(); expErr == nil && expNumeric != nil {
+		expTime = expNumeric.UTC()
+	}
+	return shared.Actor{
+		ID:             uid,
+		Email:          emailStr,
+		Role:           role,
+		TokenID:        jtiStr,
+		TokenExpiresAt: expTime,
+	}, nil
 }
