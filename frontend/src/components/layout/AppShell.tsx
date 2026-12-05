@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
-import { ArrowSquareOut, Lightning, ListBullets, PlusSquare, SignOut, Ticket } from "@phosphor-icons/react";
+import { ArrowSquareOut, ListBullets, PlusSquare, ShieldCheck, SignOut, Ticket } from "@phosphor-icons/react";
 import { toast } from "sonner";
 import { useHealthCheck } from "@/hooks/useHealthCheck";
 import { getActiveRole, isAuthenticated, useAuthStore } from "@/store/auth-store";
@@ -75,12 +75,12 @@ export function AppShell({ children }: { children: ReactNode }) {
                 </Link>
               )}
               <Link
-                to="/flash-sale"
+                to="/webhook-lab"
                 inactiveProps={{ className: `${NAV_LINK_BASE_CLS} ${INACTIVE_NAV_CLS}` }}
                 activeProps={{ className: `${NAV_LINK_BASE_CLS} ${ACTIVE_NAV_CLS}` }}
               >
-                <Lightning size={16} weight="bold" />
-                Flash Sale Lab
+                <ShieldCheck size={16} weight="bold" />
+                Webhook Lab
               </Link>
               <a
                 href="/docs"

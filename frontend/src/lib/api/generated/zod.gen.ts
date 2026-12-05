@@ -32,25 +32,6 @@ export const zApiError = z.object({
     title: z.string()
 });
 
-export const zFlashSaleBody = z.object({
-    $schema: z.url().readonly().optional(),
-    quota: z.int().gte(1).lte(500).optional().default(100),
-    requests: z.coerce.bigint().gte(BigInt(1)).lte(BigInt(500)).optional().default(BigInt(200))
-});
-
-export const zFlashSaleReport = z.object({
-    $schema: z.url().readonly().optional(),
-    concurrent_requests: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
-    duration_ms: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
-    event_id: z.string(),
-    rejected_other: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    rejected_quota_empty: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    remaining_quota_after: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    succeeded_bookings: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    ticket_type_id: z.string(),
-    zero_oversell: z.boolean()
-});
-
 export const zLoginBody = z.object({
     $schema: z.url().readonly().optional(),
     email: z.email(),
@@ -78,6 +59,16 @@ export const zCreateOrderBody = z.object({
     items: z.array(zOrderItemBody).min(1).max(4).nullable()
 });
 
+export const zOrderItemSummary = z.object({
+    id: z.string(),
+    order_id: z.string(),
+    quantity: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
+    subtotal_idr: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    ticket_type_id: z.string(),
+    ticket_type_name: z.string().optional(),
+    unit_price_idr: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
+});
+
 export const zOrderLog = z.object({
     actor_id: z.string().optional(),
     actor_type: z.string(),
@@ -87,6 +78,49 @@ export const zOrderLog = z.object({
     note: z.string(),
     order_id: z.string(),
     to_status: z.string()
+});
+
+export const zOrderLogSummary = z.object({
+    actor_id: z.string().optional(),
+    actor_type: z.string(),
+    created_at: z.iso.datetime(),
+    from_status: z.string().optional(),
+    id: z.string(),
+    note: z.string(),
+    order_id: z.string(),
+    to_status: z.string()
+});
+
+export const zOrderTicketSummary = z.object({
+    event_id: z.string(),
+    id: z.string(),
+    issued_at: z.iso.datetime(),
+    order_id: z.string(),
+    order_item_id: z.string(),
+    owner_id: z.string(),
+    seat_sequence: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
+    ticket_code: z.string(),
+    ticket_type_id: z.string()
+});
+
+export const zOrderSummary = z.object({
+    buyer_id: z.string(),
+    cancelled_at: z.iso.datetime().optional(),
+    cancelled_reason: z.string().optional(),
+    created_at: z.iso.datetime(),
+    event_id: z.string(),
+    expired_at: z.iso.datetime().optional(),
+    expires_at: z.iso.datetime(),
+    id: z.string(),
+    idempotency_key: z.string().optional(),
+    invoice_number: z.string(),
+    items: z.array(zOrderItemSummary).nullish(),
+    logs: z.array(zOrderLogSummary).nullish(),
+    paid_at: z.iso.datetime().optional(),
+    status: z.string(),
+    tickets: z.array(zOrderTicketSummary).nullish(),
+    total_amount_idr: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    total_tickets: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' })
 });
 
 export const zPaymentWebhookBody = z.object({
@@ -196,7 +230,7 @@ export const zAuthResult = z.object({
 export const zWebhookResult = z.object({
     $schema: z.url().readonly().optional(),
     idempotent_replay: z.boolean(),
-    order: zOrder.optional(),
+    order: zOrderSummary.optional(),
     outcome: z.string()
 });
 
@@ -230,23 +264,6 @@ export const zEventWritable = z.object({
     ticket_types: z.array(zTicketType).nullable(),
     title: z.string(),
     venue: z.string()
-});
-
-export const zFlashSaleBodyWritable = z.object({
-    quota: z.int().gte(1).lte(500).optional().default(100),
-    requests: z.coerce.bigint().gte(BigInt(1)).lte(BigInt(500)).optional().default(BigInt(200))
-});
-
-export const zFlashSaleReportWritable = z.object({
-    concurrent_requests: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
-    duration_ms: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
-    event_id: z.string(),
-    rejected_other: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    rejected_quota_empty: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    remaining_quota_after: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    succeeded_bookings: z.int().min(-2147483648, { error: 'Invalid value: Expected int32 to be >= -2147483648' }).max(2147483647, { error: 'Invalid value: Expected int32 to be <= 2147483647' }),
-    ticket_type_id: z.string(),
-    zero_oversell: z.boolean()
 });
 
 export const zLoginBodyWritable = z.object({
@@ -313,7 +330,7 @@ export const zAuthResultWritable = z.object({
 
 export const zWebhookResultWritable = z.object({
     idempotent_replay: z.boolean(),
-    order: zOrderWritable.optional(),
+    order: zOrderSummary.optional(),
     outcome: z.string()
 });
 
@@ -335,13 +352,6 @@ export const zRegisterUserBody = zRegisterBodyWritable;
  * Created
  */
 export const zRegisterUserResponse = zAuthResult;
-
-export const zDemoFlashSaleBody = zFlashSaleBodyWritable;
-
-/**
- * OK
- */
-export const zDemoFlashSaleResponse = zFlashSaleReport;
 
 /**
  * OK

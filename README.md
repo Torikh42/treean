@@ -28,8 +28,8 @@ In Docker Compose, the system uses a **Single Entry Point** pattern. Only the Ng
            +---------------------------------------------------+
            |  Go API Container (api:8080, internal only)       |
            |  - Chi + Huma v2 OpenAPI 3.1 router               |
-           |  - JWT Bearer auth + opt-in demo header auth      |
-           |  - Background ExpirySweeper worker (every 5s)     |
+           |  - HS256 JWT Bearer authentication              |
+           |  - Background orders.ExpirySweeper (every 5s)     |
            +---------------------------------------------------+
                       /                             \
       500ms timeout  / (Fail-Open)                   \  ACID Transactions
@@ -48,14 +48,14 @@ In Docker Compose, the system uses a **Single Entry Point** pattern. Only the Ng
 | :--- | :--- | :--- |
 | **Nginx Edge (`frontend/nginx.conf`)** | Serves the React web app and routes API calls from the same origin (`http://localhost:5173/api/...`). This avoids browser CORS preflight overhead and keeps backend ports hidden from the host. | Entry point for traffic (`restart: unless-stopped`). |
 | **Go API (`cmd/api`)** | Validates inputs, enforces role access (`ORGANIZER` vs `BUYER`), orchestrates database locks, and sweeps expired unpaid orders every 5 seconds. | Health check (`/health`) reports `503` if PostgreSQL is unreachable. |
-| **Redis 7 (`internal/redisstore`)** | Speeds up public event catalog reads (`3s` cache) and enforces per-user and per-IP rate limits using atomic Lua scripts. | **Fail-Open**: if Redis is down, slow (`> 500ms`), or `REDIS_URL` is empty, the API logs a warning and continues serving traffic directly from PostgreSQL. |
-| **PostgreSQL 17 (`internal/repository`)** | Single source of truth for ticket inventory, orders, idempotency keys, and payment webhook logs. | **Fail-Closed**: ticket bookings and webhook settlements never proceed without ACID transaction guarantees. |
+| **Redis 7 (`internal/platform/redis`, `events/cache.go`)** | Speeds up public event catalog reads (`3s` cache) and enforces per-user and per-IP rate limits using atomic Lua scripts. | **Fail-Open**: if Redis is down, slow (`> 500ms`), or `REDIS_URL` is empty, the API logs a warning and continues serving traffic directly from PostgreSQL. |
+| **PostgreSQL 17 (`internal/platform/postgres`, `modules/*/repo*.go`)** | Single source of truth for users, ticket inventory, orders, idempotency keys, and payment webhook logs. | **Fail-Closed**: ticket bookings and webhook settlements never proceed without ACID transaction guarantees. |
 
 ---
 
 ## 2. How Core Ticketing Problems Are Solved
 
-Full trade-offs are documented in [`DECISIONS.md`](DECISIONS.md) (`ADR-001` through `ADR-009`). Here is the plain-English summary:
+Full trade-offs are documented in [`DECISIONS.md`](DECISIONS.md) (`ADR-001` through `ADR-010`). Here is the plain-English summary:
 
 1. **Zero Oversell During Flash Sales (`ADR-003`)**
    - **Problem:** 200 buyers click "Buy" at the same millisecond for 100 remaining tickets, or two buyers lock `[VIP, Reguler]` vs `[Reguler, VIP]` in opposite order and cause a deadlock.
@@ -68,7 +68,7 @@ Full trade-offs are documented in [`DECISIONS.md`](DECISIONS.md) (`ADR-001` thro
 3. **15-Minute Payment Hold & Auto-Expiry (`ADR-005`)**
    - **Problem:** Unpaid reservations (`WAITING_PAYMENT`) must expire after 15 minutes and return their tickets to the pool immediately.
    - **Solution:** Hybrid expiry:
-     - **Background Worker (`worker.ExpirySweeper`):** Runs every `5s`, picks up to 50 overdue orders using `FOR UPDATE SKIP LOCKED`, marks them `EXPIRED`, restores `remaining_quota`, and invalidates the Redis event cache.
+     - **Background Worker (`orders.ExpirySweeper`):** Runs every `5s`, picks up to 50 overdue orders using `FOR UPDATE SKIP LOCKED`, marks them `EXPIRED`, restores `remaining_quota`, and invalidates the Redis event cache.
      - **Lazy Pre-Check:** Event reads and order mutations check a partial index (`WHERE status = 'WAITING_PAYMENT'`) so overdue quota is released even between 5-second ticks.
 
 4. **Safe Double-Click & Retry Checkout (`ADR-009`)**
@@ -99,7 +99,7 @@ The frontend (`frontend/`) follows [`DESIGN.md`](DESIGN.md) in a **Signal Yellow
 
 - **Antislop Dials (`R-37`):** `ENERGY 3 / RHYTHM 3 / MOTION 2`
   - **ENERGY 3:** High-contrast `#111111` structural borders (`2px` to `3px`) and sharp zero-blur offset shadows (`4px 4px 0 #111111`).
-  - **RHYTHM 3:** Asymmetric split layouts where active checkout and flash-sale simulators take visual priority while tables and logs stay compact.
+  - **RHYTHM 3:** Asymmetric split layouts where active checkout and webhook simulators take visual priority while tables and logs stay compact.
   - **MOTION 2:** Tactile `2px` button press displacement on hover/active with zero infinite decorative animations, respecting `prefers-reduced-motion`.
 - **Color Palette (`<= 3 Core + 1 Accent`, `R-29`, WCAG AA/AAA `R-25`):**
   - **Canvas Ground (`#F6F3EB`):** Warm archival paper cream to reduce glare compared to pure white.
@@ -117,27 +117,33 @@ The frontend (`frontend/`) follows [`DESIGN.md`](DESIGN.md) in a **Signal Yellow
 
 ---
 
-## 4. Project Structure (Clean Layered Architecture)
+## 4. Project Structure (Go Modular Monolith)
 
 ```text
 .
-├── cmd/api/                      # Minimal entrypoint: config, migrations, Redis, worker, graceful shutdown
+├── cmd/api/                      # Composition root: wires platform + 4 domain modules, worker, graceful shutdown
 ├── internal/
-│   ├── config/                   # Env loader, validation, defaults, and slog secret redaction
-│   ├── domain/                   # Pure entities, order state machine (CanPay/CanCancel), SHA-512 & error codes
-│   ├── handler/                  # HTTP/Huma handlers, request/response DTOs, and domain error mapper
-│   ├── middleware/               # Client IP extractor, JWT + demo auth, Redis rate limiter, CORS, logger, recoverer
-│   ├── redisstore/               # Fail-open go-redis client, Lua fixed-window limiter, and 3s event catalog cache
-│   ├── repository/               # pgxpool PostgreSQL repositories, locking SQL, and advisory-locked migrator
-│   ├── routes/                   # Chi router, Huma v2 OpenAPI 3.1 + Scalar setup, and route registration
-│   ├── service/                  # Business use cases and consumer-defined repository/cache interfaces
-│   └── worker/                   # Background ExpirySweeper ticker (FOR UPDATE SKIP LOCKED + cache invalidation)
+│   ├── architecture_test.go      # Go AST boundary test enforcing DAG imports and module isolation
+│   ├── shared/                   # Minimal shared kernel: Actor, Role, DomainError, ErrCode* constants
+│   ├── contracts/                # HTTP/JSON-ready cross-module DTOs and client interfaces (events, orders)
+│   ├── platform/
+│   │   ├── config/               # Env loader, validation, defaults, and slog secret redaction
+│   │   ├── middleware/           # Client IP extractor, JWT auth, Redis rate limiter + PoW, CORS, logger, recoverer
+│   │   ├── postgres/             # pgxpool constructor and advisory-locked SQL migrator
+│   │   ├── redis/                # Fail-open go-redis client, JSON cache helpers, Lua rate limiter, PoW nonce store
+│   │   ├── security/             # Stateless HMAC-SHA-256 PoW verifier and SHA-512 webhook signature helpers
+│   │   └── server/               # Chi + Huma v2 OpenAPI/Scalar router, /health probe, and DomainError mapper
+│   └── modules/                  # Isolated vertical business modules (zero direct cross-module imports)
+│       ├── auth/                 # Registration, login pre-bcrypt guards, HS256 JWT issuance/verification
+│       ├── events/               # Event CRUD, ticket tier validation, 3s Redis catalog cache, lookup adapter
+│       ├── orders/               # ACID checkout + advisory locks, idempotency, ExpirySweeper, split repo_*.go
+│       └── payments/             # Signed SHA-512 payment webhook verification, audit log, simulated /pay endpoint
 ├── frontend/                     # React 19 + Vite + TanStack Router/Query/Form + @hey-api/openapi-ts + Nginx config
 ├── migrations/                   # Embedded SQL: 001_init_schema.sql, 002_seed_demo.sql, 003_order_idempotency.sql
-├── tests/                        # PostgreSQL + Redis integration & 200-concurrent-buyer suite (-tags=integration)
-├── web/                          # Embedded minimal /demo API HTML landing stub
-├── DECISIONS.md                  # Architecture Decision Records (ADR-001 through ADR-009)
+├── tests/                        # PostgreSQL + Redis end-to-end & concurrent checkout suite (-tags=integration)
+├── DECISIONS.md                  # Architecture Decision Records (ADR-001 through ADR-010)
 ├── DESIGN.md                     # Signal Yellow Web-Brutalism design tokens & antislop rules
+├── GLOSSARY.md                   # Domain vocabulary and bounded-context terminology
 ├── docker-compose.yml            # Single-entry-point runtime (Nginx :5173 + Go API + PostgreSQL 17 + Redis 7)
 ├── docker-compose.db-debug.yml   # Optional port override exposing :5432, :6379, and :8080 to localhost
 ├── Dockerfile                    # Multi-stage Alpine build for the Go API binary
@@ -168,7 +174,6 @@ On startup, `api` waits for PostgreSQL, acquires a migration advisory lock, appl
 - **Scalar Interactive API Docs:** `http://localhost:5173/docs`
 - **OpenAPI 3.1 JSON Spec:** `http://localhost:5173/openapi.json`
 - **Health Check:** `http://localhost:5173/health` (`200 {"status":"ok"}` when DB is healthy)
-- **Backend Landing Stub:** `http://localhost:5173/demo`
 
 ### Optional: Expose Internal Ports (`:5432`, `:6379`, `:8080`) for Local Debugging
 
@@ -192,7 +197,7 @@ make down
 
 ## 6. Configuration (`.env.example`)
 
-`cmd/api` reads configuration from environment variables (see [`.env.example`](.env.example) and [`internal/config/config.go`](internal/config/config.go)):
+`cmd/api` reads configuration from environment variables (see [`.env.example`](.env.example) and [`internal/platform/config/config.go`](internal/platform/config/config.go)):
 
 | Variable | Required | Default (`config.Load`) | Compose Value | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -210,12 +215,10 @@ make down
 | `RATE_LIMIT_LOGIN_IP_HARD_MAX` | No | `600` | `600` | Hard `POST /api/v1/auth/login` ceiling per IP per `1 minute` (`429 RATE_LIMITED`) |
 | `RATE_LIMIT_ORDER_USER_MAX` | No | `20` | `20` | Max order create/cancel requests per authenticated `user_id` per `1 minute` |
 | `RATE_LIMIT_ORDER_IP_MAX` | No | `0` | `0` | Optional order create/cancel ceiling per IP per `1 minute` (`0` disables IP limit for CG-NAT safety) |
-| `RATE_LIMIT_DEMO_FLASH_SALE_MAX` | No | `5` | `5` | Max `POST /api/v1/demo/flash-sale` runs per IP per `1 minute` |
 | `POW_DIFFICULTY` | No | `16` | `16` | Required leading zero bits (`8..24`) for self-hosted SHA-256 PoW challenges |
 | `POW_SECRET` | No | `JWT_SECRET` | `""` (`JWT_SECRET` fallback) | Optional HMAC-SHA-256 signing key for `X-PoW-Challenge` tokens; defaults to `JWT_SECRET` when blank |
 | `JWT_SECRET` | Yes | - | `dev-jwt-secret-change-in-production` | HS256 secret used to sign and verify Bearer JWT tokens |
 | `WEBHOOK_SECRET` | Yes | - | `dev-webhook-secret-change-in-production` | Shared secret for SHA-512 payment webhook verification (fails closed if blank) |
-| `ALLOW_DEMO_HEADER_AUTH` | No | `false` | `true` | Allows `X-User-ID` and `X-User-Role` demo headers for local concurrency tests |
 | `EXPIRY_SWEEP_INTERVAL` | No | `5s` | `5s` | Interval between background `ExpirySweeper` runs |
 | `HTTP_READ_TIMEOUT` | No | `15s` | `15s` | HTTP server read timeout |
 | `HTTP_WRITE_TIMEOUT` | No | `30s` | `30s` | HTTP server write timeout |
@@ -247,12 +250,11 @@ Seeded event:
 
 ---
 
-## 8. Authentication Modes
+## 8. Authentication
 
-Protected endpoints support two authentication modes ([`internal/middleware/auth.go`](internal/middleware/auth.go)):
+Protected endpoints authenticate callers exclusively via HS256 Bearer JWT tokens ([`internal/platform/middleware/auth.go`](internal/platform/middleware/auth.go), [`internal/modules/auth/jwt.go`](internal/modules/auth/jwt.go)):
 
-1. **Bearer JWT (Standard):** Sign up via `POST /api/v1/auth/register` or sign in via `POST /api/v1/auth/login` and send `Authorization: Bearer <access_token>`. On page reload, the web app validates stored tokens against `GET /api/v1/auth/me`.
-2. **Local Demo Headers (Opt-in):** When `ALLOW_DEMO_HEADER_AUTH=true`, requests may pass `X-User-ID: <uuid>` and `X-User-Role: ORGANIZER|BUYER`. Missing demo accounts are created on the fly via `EnsureDemoUser` so 200-buyer load tests can run without pre-generating 200 bcrypt JWTs.
+- **Bearer JWT:** Sign up via `POST /api/v1/auth/register` or sign in via `POST /api/v1/auth/login` and send `Authorization: Bearer <access_token>`. On page reload, the web app validates stored tokens against `GET /api/v1/auth/me`.
 
 ---
 
@@ -262,7 +264,7 @@ Protected endpoints support two authentication modes ([`internal/middleware/auth
 | :--- | :--- | :--- |
 | `/` | Public | Live Event Box Office catalog with title/venue search and remaining tier quotas |
 | `/events/$eventId` | Public view / `BUYER` checkout | Event & tier quota breakdown; guests see a sign-in prompt, `ORGANIZER` accounts see a Buyer-only notice, and `BUYER` accounts can reserve `1..4` tickets with automatic `Idempotency-Key` protection |
-| `/flash-sale` | Public | 200-concurrent Flash Sale benchmark (`POST /api/v1/demo/flash-sale`) and interactive SHA-512 Webhook Lab |
+| `/webhook-lab` | Public | Interactive SHA-512 Webhook Simulator and late-capture / replay tester |
 | `/login` | Guest-only (`requireGuest`) | Email/password JWT sign-in with sanitized `redirect` support |
 | `/register` | Guest-only (`requireGuest`) | Create a `BUYER` or `ORGANIZER` account (`POST /api/v1/auth/register`) |
 | `/forbidden` | Public | Role mismatch notice (`403`) with direct navigation back to valid pages |
@@ -280,7 +282,6 @@ All routes are available through the Nginx entry point at `http://localhost:5173
 | `GET` | `/health` | Public | Pings PostgreSQL (`200 {"status":"ok"}` or `503 {"status":"unhealthy"}`) |
 | `GET` | `/docs` | Public | Scalar interactive OpenAPI 3.1 documentation UI |
 | `GET` | `/openapi.json` | Public | Generated OpenAPI 3.1 JSON specification |
-| `GET` | `/demo` | Public | Minimal HTML API landing stub |
 | `POST` | `/api/v1/auth/register` | Public | Register `ORGANIZER` or `BUYER` account and return JWT (`201`, soft IP PoW `403 CHALLENGE_REQUIRED`, hard IP `429`) |
 | `POST` | `/api/v1/auth/login` | Public | Authenticate email/password and return JWT (`200`, email-hash + failed-attempt guard, soft IP PoW `403`, hard IP `429`) |
 | `GET` | `/api/v1/auth/me` | Authenticated | Return caller profile (`200`, or `401` if token is invalid or user was deleted) |
@@ -296,7 +297,6 @@ All routes are available through the Nginx entry point at `http://localhost:5173
 | `POST` | `/api/v1/orders/{id}/cancel` | Order Buyer | Cancel `WAITING_PAYMENT` order, restore quota, and invalidate cache (`200`) |
 | `POST` | `/api/v1/orders/{id}/pay` | Buyer / Event Organizer | Demo helper that signs and submits a settlement webhook (`200`) |
 | `POST` | `/api/v1/webhooks/payment` | Signed Webhook | Process Midtrans-style SHA-512 payment callback (`200`, `400`, `401`, `404`, `409`) |
-| `POST` | `/api/v1/demo/flash-sale` | Public | Run in-process concurrent booking benchmark (default `requests=200`, `quota=100`, max `500`, IP rate-limited) |
 
 ---
 
@@ -370,31 +370,9 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:5173/api/v1/webhooks/payme
 
 ## 12. Testing, Formatting & Linting
 
-### 200-Concurrent Booking Proof (Zero Oversell)
+### Concurrent Checkout Proof (Zero Oversell)
 
-Both the in-process benchmark (`TestDemoService_RunFlashSaleDefaultSpike`, `POST /api/v1/demo/flash-sale`) and the live PostgreSQL integration test (`TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell`) fire `200` simultaneous 1-ticket checkout requests behind a synchronized start barrier against a `100`-ticket `Reguler` pool:
-
-```bash
-go test -v -race -run TestDemoService_RunFlashSaleDefaultSpike ./internal/service/...
-```
-
-Verified result (`100` succeeded, `100` rejected with `409 QUOTA_EXHAUSTED`, `remaining_quota = 0`, `zero_oversell = true`):
-
-```json
-{
-  "concurrent_requests": 200,
-  "succeeded_bookings": 100,
-  "rejected_quota_empty": 100,
-  "rejected_other": 0,
-  "remaining_quota_after": 0,
-  "zero_oversell": true
-}
-```
-
-```text
-=== RUN   TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell
---- PASS: TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell (0.31s)
-```
+The PostgreSQL integration test (`TestIntegration_ConcurrentCheckout_ZeroOversell`) fires `25` simultaneous 1-ticket JWT-authenticated checkout requests behind a synchronized start barrier against a `10`-ticket `Reguler` pool and verifies exact `10` created orders, `15` `409 Conflict` rejections, `SUM(total_tickets) == 10`, and `remaining_quota == 0`.
 
 ### Unit Tests (No External Database Required)
 
@@ -433,7 +411,7 @@ go test -v -race -tags=integration ./tests/...
 - `TestIntegration_ExpirySweeper_AndLateWebhookRejection`: backdated `expires_at` sweep via `ExpirySweeper.RunOnce`, quota recovery, `409 ORDER_EXPIRED` rejection on late settlement, `0` tickets issued, and `REJECTED_LATE_EXPIRED` + `requires_refund = true` audit logging.
 - `TestIntegration_WebhookValidationAudit_AndFailureTransition`: missing/empty signature (`401` + `SIGNATURE_INVALID`), negative/mismatched `gross_amount` (`400` + `AMOUNT_MISMATCH`), and signed `deny` webhook restoring quota and transitioning `WAITING_PAYMENT` -> `CANCELLED` (`PROCESSED_FAILED`).
 - `TestIntegration_WebhookIdempotency_10ParallelReplays`: 10 concurrent identical signed webhooks returning `200 OK` (`1` `PROCESSED_PAID`, `9` `IGNORED_DUPLICATE`) with exact `4` issued tickets.
-- `TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell`: 200 concurrent distinct buyers racing for 100 `Reguler` tickets (`100` `201 Created`, `100` `409 Conflict`, DB `SUM(total_tickets) == 100`, `remaining_quota == 0`).
+- `TestIntegration_ConcurrentCheckout_ZeroOversell`: 25 concurrent JWT-authenticated buyers racing for 10 `Reguler` tickets (`10` `201 Created`, `15` `409 Conflict`, DB `SUM(total_tickets) == 10`, `remaining_quota == 0`).
 - `TestIntegration_AuthMe_And_OrganizerEventsList`: JWT `/api/v1/auth/me` verification (without leaking `password_hash`) and organizer-only event ownership isolation on `GET /api/v1/organizer/events`.
 - `TestIntegration_OrganizerEventUpdate_SwapReuseAndConflicts`: atomic tier updates, quota shrink protection (`409 QUOTA_CONFLICT`), ordered-tier deletion protection (`409 TIER_HAS_ORDERS`), and tier name swap/reuse without unique constraint errors.
 - `TestIntegration_OrganizerEventDelete`: blocks deleting events with existing orders (`409 EVENT_HAS_ORDERS`) and allows `204 No Content` deletion for unused events.

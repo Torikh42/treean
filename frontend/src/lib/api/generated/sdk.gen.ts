@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { CancelOrderData, CancelOrderErrors, CancelOrderResponses, CreateEventData, CreateEventErrors, CreateEventResponses, CreateOrderData, CreateOrderErrors, CreateOrderResponses, DeleteEventData, DeleteEventErrors, DeleteEventResponses, DemoFlashSaleData, DemoFlashSaleErrors, DemoFlashSaleResponses, GetEventData, GetEventErrors, GetEventResponses, GetMeData, GetMeErrors, GetMeResponses, GetOrderData, GetOrderErrors, GetOrderResponses, ListEventsData, ListEventsErrors, ListEventsResponses, ListMyOrdersData, ListMyOrdersErrors, ListMyOrdersResponses, ListOrganizerEventsData, ListOrganizerEventsErrors, ListOrganizerEventsResponses, LoginUserData, LoginUserErrors, LoginUserResponses, PaymentWebhookData, PaymentWebhookErrors, PaymentWebhookResponses, PayOrderDemoData, PayOrderDemoErrors, PayOrderDemoResponses, RegisterUserData, RegisterUserErrors, RegisterUserResponses, UpdateEventData, UpdateEventErrors, UpdateEventResponses } from './types.gen';
+import type { CancelOrderData, CancelOrderErrors, CancelOrderResponses, CreateEventData, CreateEventErrors, CreateEventResponses, CreateOrderData, CreateOrderErrors, CreateOrderResponses, DeleteEventData, DeleteEventErrors, DeleteEventResponses, GetEventData, GetEventErrors, GetEventResponses, GetMeData, GetMeErrors, GetMeResponses, GetOrderData, GetOrderErrors, GetOrderResponses, ListEventsData, ListEventsErrors, ListEventsResponses, ListMyOrdersData, ListMyOrdersErrors, ListMyOrdersResponses, ListOrganizerEventsData, ListOrganizerEventsErrors, ListOrganizerEventsResponses, LoginUserData, LoginUserErrors, LoginUserResponses, PaymentWebhookData, PaymentWebhookErrors, PaymentWebhookResponses, PayOrderDemoData, PayOrderDemoErrors, PayOrderDemoResponses, RegisterUserData, RegisterUserErrors, RegisterUserResponses, UpdateEventData, UpdateEventErrors, UpdateEventResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -48,18 +48,6 @@ export const registerUser = <ThrowOnError extends boolean = false>(options: Opti
     headers: {
         'Content-Type': 'application/json',
         ...options.headers
-    }
-});
-
-/**
- * Execute concurrent buyer spike benchmark (default: 200 requests vs 100 quota)
- */
-export const demoFlashSale = <ThrowOnError extends boolean = false>(options?: Options<DemoFlashSaleData, ThrowOnError>): RequestResult<DemoFlashSaleResponses, DemoFlashSaleErrors, ThrowOnError> => (options?.client ?? client).post<DemoFlashSaleResponses, DemoFlashSaleErrors, ThrowOnError>({
-    url: '/api/v1/demo/flash-sale',
-    ...options,
-    headers: {
-        'Content-Type': 'application/json',
-        ...options?.headers
     }
 });
 
