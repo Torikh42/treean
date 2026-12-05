@@ -231,11 +231,12 @@ func (s *Service) expireAndInvalidate(ctx context.Context, eventID *uuid.UUID) e
 		return err
 	}
 	if res != nil && res.ExpiredCount > 0 {
-		if len(res.TouchedEventIDs) > 0 {
+		switch {
+		case len(res.TouchedEventIDs) > 0:
 			s.invalidateCache(ctx, res.TouchedEventIDs...)
-		} else if eventID != nil {
+		case eventID != nil:
 			s.invalidateCache(ctx, *eventID)
-		} else {
+		default:
 			s.invalidateCache(ctx)
 		}
 	}

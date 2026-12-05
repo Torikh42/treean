@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -20,10 +21,10 @@ const (
 // IssueJWT signs a standard HS256 JWT token for u valid for ttl (defaulting to 24h when non-positive).
 func IssueJWT(secret []byte, u *User, ttl time.Duration) (string, error) {
 	if len(bytes.TrimSpace(secret)) == 0 {
-		return "", fmt.Errorf("signing jwt: secret is required")
+		return "", errors.New("signing jwt: secret is required")
 	}
 	if u == nil || u.ID == uuid.Nil {
-		return "", fmt.Errorf("signing jwt: valid user is required")
+		return "", errors.New("signing jwt: valid user is required")
 	}
 	if ttl <= 0 {
 		ttl = jwtTokenTTL

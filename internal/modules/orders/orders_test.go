@@ -97,7 +97,7 @@ func TestOrder_CanPayAndCanCancel(t *testing.T) {
 	}
 }
 
-func TestRepoHelpers_CheckoutTotalsIdempotencyAndCodes(t *testing.T) {
+func TestRepoHelpers_CheckoutAggregationTotalsAndOverflow(t *testing.T) {
 	t.Parallel()
 
 	idLow := uuid.MustParse("11111111-1111-1111-1111-111111111111")
@@ -138,6 +138,10 @@ func TestRepoHelpers_CheckoutTotalsIdempotencyAndCodes(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected int64 overflow error")
 	}
+}
+
+func TestRepoHelpers_IdempotencyInvoicesCodesAndFailureClassification(t *testing.T) {
+	t.Parallel()
 
 	if inv := formatInvoiceNumber(time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC), 42); inv != "INV-2026-000042" {
 		t.Fatalf("formatInvoiceNumber = %q, want INV-2026-000042", inv)

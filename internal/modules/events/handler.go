@@ -63,7 +63,7 @@ func (h *Handler) Create(ctx context.Context, in *struct{ Body CreateEventBody }
 	}
 	tiers := make([]CreateTierInput, len(in.Body.TicketTypes))
 	for i, tt := range in.Body.TicketTypes {
-		tiers[i] = CreateTierInput{Name: tt.Name, PriceIDR: tt.PriceIDR, TotalQuota: tt.TotalQuota}
+		tiers[i] = CreateTierInput(tt)
 	}
 	ev, err := h.svc.CreateEvent(ctx, actor, CreateEventInput{
 		Title:       in.Body.Title,

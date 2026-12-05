@@ -30,7 +30,7 @@ const (
 )
 
 // DomainError carries an HTTP status code, stable machine code, client-safe message, and optional Retry-After duration.
-type DomainError struct { //nolint:revive // Explicit DomainError name prevents shadowing Go's built-in error interface.
+type DomainError struct {
 	Code              string
 	HTTPStatus        int
 	Message           string

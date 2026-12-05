@@ -355,7 +355,7 @@ func TestAuthService_ParseJWTRejectsInvalidTokens(t *testing.T) {
 	}
 }
 
-func TestAuthService_LoginRateLimitLockoutAndTimingParity(t *testing.T) {
+func TestAuthService_LoginAccountBucketRateLimit(t *testing.T) {
 	t.Parallel()
 
 	ctx := captureClientIPContext(t, "203.0.113.10:12345")
@@ -370,6 +370,10 @@ func TestAuthService_LoginRateLimitLockoutAndTimingParity(t *testing.T) {
 	if len(blockedLimiter.keys) != 1 || !strings.HasPrefix(blockedLimiter.keys[0], "rl:login:acct:") {
 		t.Fatalf("expected account bucket keyed by email hash, got %v", blockedLimiter.keys)
 	}
+}
+
+func TestAuthService_LoginFailLockoutResetAndIPScope(t *testing.T) {
+	t.Parallel()
 
 	repo := newMockUserRepo()
 	hash, err := bcrypt.GenerateFromPassword([]byte("right-password"), bcryptCost)
@@ -415,8 +419,12 @@ func TestAuthService_LoginRateLimitLockoutAndTimingParity(t *testing.T) {
 	if _, lerr := svc.Login(otherIPCtx, targetEmail, "right-password"); lerr != nil {
 		t.Fatalf("expected other IP to log in cleanly, got %v", lerr)
 	}
+}
 
-	// Missing email pays cost-10 dummy bcrypt timing parity.
+func TestAuthService_LoginDummyBcryptTimingParity(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(newMockUserRepo(), "jwt-secret")
 	start := time.Now()
 	_, missingErr := svc.Login(t.Context(), "missing@event.local", "any-password")
 	assertDomainErr(t, missingErr, http.StatusUnauthorized, shared.ErrCodeInvalidCredentials)

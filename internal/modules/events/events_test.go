@@ -335,19 +335,33 @@ func TestEventCache_FailOpenWhenRedisDisabled(t *testing.T) {
 	}
 }
 
-func TestEventService_GuardsValidationCacheAndCRUD(t *testing.T) {
+func seedEventForServiceTest(t *testing.T, svc *Service, org shared.Actor, future time.Time) *Event {
+	t.Helper()
+
+	ev, err := svc.CreateEvent(t.Context(), org, CreateEventInput{
+		Title: "  Go Conf  ", Description: "  Annual  ", Venue: "  Jakarta  ", EventDate: future,
+		TicketTypes: []CreateTierInput{
+			{Name: "Reguler", PriceIDR: 100000, TotalQuota: 50},
+			{Name: "VIP", PriceIDR: 250000, TotalQuota: 20},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateEvent failed: %v", err)
+	}
+	return ev
+}
+
+func TestEventService_CreateValidationAndCacheInvalidation(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
 	org1 := shared.Actor{ID: uuid.New(), Role: shared.RoleOrganizer}
-	org2 := shared.Actor{ID: uuid.New(), Role: shared.RoleOrganizer}
 	buyer := shared.Actor{ID: uuid.New(), Role: shared.RoleBuyer}
 	future := time.Now().UTC().Add(48 * time.Hour)
 
 	evRepo := newMockEventRepo()
-	expClient := &stubExpiryClient{}
 	cache := &stubEventCache{}
-	svc := NewService(evRepo, expClient).WithCache(cache, 3*time.Second)
+	svc := NewService(evRepo, &stubExpiryClient{}).WithCache(cache, 3*time.Second)
 
 	_, err := svc.CreateEvent(ctx, buyer, CreateEventInput{Title: "Conf", Venue: "Hall", EventDate: future})
 	assertDomainErr(t, err, http.StatusForbidden, shared.ErrCodeForbidden)
@@ -358,19 +372,24 @@ func TestEventService_GuardsValidationCacheAndCRUD(t *testing.T) {
 	})
 	assertDomainErr(t, err, http.StatusUnprocessableEntity, shared.ErrCodeValidation)
 
-	ev1, err := svc.CreateEvent(ctx, org1, CreateEventInput{
-		Title: "  Go Conf  ", Description: "  Annual  ", Venue: "  Jakarta  ", EventDate: future,
-		TicketTypes: []CreateTierInput{
-			{Name: "Reguler", PriceIDR: 100000, TotalQuota: 50},
-			{Name: "VIP", PriceIDR: 250000, TotalQuota: 20},
-		},
-	})
-	if err != nil {
-		t.Fatalf("CreateEvent failed: %v", err)
-	}
+	ev1 := seedEventForServiceTest(t, svc, org1, future)
 	if ev1.Title != "Go Conf" || cache.invCalls != 1 {
 		t.Fatalf("unexpected CreateEvent outcome: title=%q invCalls=%d", ev1.Title, cache.invCalls)
 	}
+}
+
+func TestEventService_ListAndGetLazyExpiryWithCache(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	org1 := shared.Actor{ID: uuid.New(), Role: shared.RoleOrganizer}
+	future := time.Now().UTC().Add(48 * time.Hour)
+
+	evRepo := newMockEventRepo()
+	expClient := &stubExpiryClient{}
+	cache := &stubEventCache{}
+	svc := NewService(evRepo, expClient).WithCache(cache, 3*time.Second)
+	ev1 := seedEventForServiceTest(t, svc, org1, future)
 
 	// ListEvents miss -> lazy expiry + DB + populate cache.
 	list, err := svc.ListEvents(ctx)
@@ -397,8 +416,20 @@ func TestEventService_GuardsValidationCacheAndCRUD(t *testing.T) {
 	if len(expClient.calls) != 2 || expClient.calls[1].EventID == nil || *expClient.calls[1].EventID != ev1.ID {
 		t.Fatalf("unexpected scoped expiry call: %+v", expClient.calls)
 	}
+}
 
-	// Simulate 5 sold/held tickets on Reguler and verify organizer update constraints.
+func TestEventService_UpdateDeleteAndLookupAdapter(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	org1 := shared.Actor{ID: uuid.New(), Role: shared.RoleOrganizer}
+	org2 := shared.Actor{ID: uuid.New(), Role: shared.RoleOrganizer}
+	future := time.Now().UTC().Add(48 * time.Hour)
+
+	evRepo := newMockEventRepo()
+	svc := NewService(evRepo, &stubExpiryClient{}).WithCache(&stubEventCache{}, 3*time.Second)
+	ev1 := seedEventForServiceTest(t, svc, org1, future)
+
 	regID := ev1.TicketTypes[0].ID
 	vipID := ev1.TicketTypes[1].ID
 	evRepo.mu.Lock()
@@ -407,7 +438,7 @@ func TestEventService_GuardsValidationCacheAndCRUD(t *testing.T) {
 	evRepo.eventHasOrders[ev1.ID] = true
 	evRepo.mu.Unlock()
 
-	_, err = svc.UpdateEvent(ctx, org1, ev1.ID, UpdateEventInput{
+	_, err := svc.UpdateEvent(ctx, org1, ev1.ID, UpdateEventInput{
 		Title: "Org1 Updated", Venue: "Hall B", EventDate: future,
 		TicketTypes: []UpdateTierInput{
 			{ID: &regID, Name: "Reguler", PriceIDR: 100000, TotalQuota: 4},

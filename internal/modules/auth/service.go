@@ -94,7 +94,7 @@ type RegisterInput struct {
 }
 
 // AuthResult holds user details alongside a signed JWT token.
-type AuthResult struct {
+type AuthResult struct { //nolint:revive // Preserves public OpenAPI schema name AuthResult.
 	User        *User  `json:"user"`
 	AccessToken string `json:"access_token"`
 }

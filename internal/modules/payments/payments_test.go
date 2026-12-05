@@ -262,7 +262,7 @@ func TestPaymentService_SettlementOutcomesAndCacheInvalidation(t *testing.T) {
 	}
 }
 
-func TestPaymentService_FailUnknownDemoPayAndAuditFailures(t *testing.T) {
+func TestPaymentService_FailUnknownAndPayOrderForDemo(t *testing.T) {
 	t.Parallel()
 
 	const secret = "demo-pay-secret"
@@ -306,11 +306,21 @@ func TestPaymentService_FailUnknownDemoPayAndAuditFailures(t *testing.T) {
 	if err != nil || orgRes.Outcome != OutcomeProcessedPaid {
 		t.Fatalf("organizer PayOrderForDemo failed: res=%+v err=%v", orgRes, err)
 	}
+}
+
+func TestPaymentService_AuditFailuresWithoutRefund(t *testing.T) {
+	t.Parallel()
+
+	const secret = "demo-pay-secret"
+	orderID := uuid.New()
+	eventID := uuid.New()
+	evLookup := &mockEventLookup{ev: &contracts.EventSummary{ID: eventID, OrganizerID: uuid.New()}}
+	sig := security.ComputeSHA512Signature(orderID.String(), "200", 350000, secret)
 
 	// FailPayment error never sets RequiresRefund=true.
 	errRepo := &mockWebhookRepo{}
 	errSvc := NewService(&mockOrderPaymentClient{failErr: shared.NewOrderExpiredError("expired")}, errRepo, evLookup, secret)
-	_, err = errSvc.ProcessWebhook(t.Context(), WebhookInput{
+	_, err := errSvc.ProcessWebhook(t.Context(), WebhookInput{
 		OrderID: orderID.String(), StatusCode: "200", GrossAmount: 350000, TransactionStatus: "deny", SignatureKey: sig,
 	})
 	assertDomainErr(t, err, http.StatusConflict, shared.ErrCodeOrderExpired)
