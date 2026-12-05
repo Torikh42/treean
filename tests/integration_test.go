@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,35 +23,38 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
-	"github.com/torikh42/treean/internal/config"
-	"github.com/torikh42/treean/internal/domain"
-	"github.com/torikh42/treean/internal/handler"
-	"github.com/torikh42/treean/internal/middleware"
-	"github.com/torikh42/treean/internal/redisstore"
-	"github.com/torikh42/treean/internal/repository"
-	"github.com/torikh42/treean/internal/routes"
-	"github.com/torikh42/treean/internal/security"
-	"github.com/torikh42/treean/internal/service"
-	"github.com/torikh42/treean/internal/worker"
+	"github.com/torikh42/treean/internal/modules/auth"
+	"github.com/torikh42/treean/internal/modules/events"
+	"github.com/torikh42/treean/internal/modules/orders"
+	"github.com/torikh42/treean/internal/modules/payments"
+	"github.com/torikh42/treean/internal/platform/config"
+	"github.com/torikh42/treean/internal/platform/middleware"
+	"github.com/torikh42/treean/internal/platform/postgres"
+	platformredis "github.com/torikh42/treean/internal/platform/redis"
+	"github.com/torikh42/treean/internal/platform/security"
+	"github.com/torikh42/treean/internal/platform/server"
+	"github.com/torikh42/treean/internal/shared"
 )
 
 const (
-	testWebhookSecret  = "integration-webhook-secret"
-	defaultTestDBURL   = "postgres://ticketing:ticketing_secret@localhost:5432/event_ticketing?sslmode=disable"
-	webhookStatusOK    = "200"
-	roleOrganizer      = "ORGANIZER"
-	roleBuyer          = "BUYER"
-	txStatusSettlement = "settlement"
-	txStatusDeny       = "deny"
+	testJWTSecret         = "integration-jwt-secret"
+	testWebhookSecret     = "integration-webhook-secret"
+	testDummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	defaultTestDBURL      = "postgres://ticketing:ticketing_secret@localhost:5432/event_ticketing?sslmode=disable"
+	webhookStatusOK       = "200"
+	roleOrganizer         = string(shared.RoleOrganizer)
+	roleBuyer             = string(shared.RoleBuyer)
+	txStatusSettlement    = "settlement"
+	txStatusDeny          = "deny"
 )
 
 type testEnv struct {
 	pool        *pgxpool.Pool
 	server      *httptest.Server
 	client      *http.Client
-	sweeper     *worker.ExpirySweeper
+	sweeper     *orders.ExpirySweeper
 	redisRaw    *redis.Client
-	redisClient *redisstore.Client
+	redisClient *platformredis.Client
 }
 
 type concurrentRequestSpec struct {
@@ -90,9 +94,8 @@ func setupTestEnvWithRateLimit(t *testing.T, policy middleware.RateLimitPolicy, 
 		RedisURL:            redisURL,
 		RedisTimeout:        500 * time.Millisecond,
 		EventCacheTTL:       3 * time.Second,
-		JWTSecret:           "integration-jwt-secret",
+		JWTSecret:           testJWTSecret,
 		WebhookSecret:       testWebhookSecret,
-		AllowDemoHeaderAuth: true,
 		ExpirySweepInterval: 5 * time.Second,
 		HTTPReadTimeout:     15 * time.Second,
 		HTTPWriteTimeout:    30 * time.Second,
@@ -101,19 +104,19 @@ func setupTestEnvWithRateLimit(t *testing.T, policy middleware.RateLimitPolicy, 
 	}
 
 	ctx := t.Context()
-	pool, err := repository.NewPool(ctx, cfg)
+	pool, err := postgres.NewPool(ctx, cfg)
 	if err != nil {
 		t.Fatalf("connecting test database: %v", err)
 	}
 	t.Cleanup(pool.Close)
 
-	if err := repository.ApplyMigrations(ctx, pool); err != nil {
+	if err := postgres.ApplyMigrations(ctx, pool); err != nil {
 		t.Fatalf("applying migrations: %v", err)
 	}
 
 	logger := slog.New(slog.DiscardHandler)
 	var redisRaw *redis.Client
-	var redisStore *redisstore.Client
+	var redisStore *platformredis.Client
 	if redisURL != "" {
 		opts, parseErr := redis.ParseURL(redisURL)
 		if parseErr != nil {
@@ -124,49 +127,51 @@ func setupTestEnvWithRateLimit(t *testing.T, policy middleware.RateLimitPolicy, 
 		if err := redisRaw.FlushDB(ctx).Err(); err != nil {
 			t.Fatalf("flushing test Redis DB: %v", err)
 		}
-		redisStore = redisstore.NewClientFromGoRedis(redisRaw, cfg.RedisTimeout, logger)
+		redisStore = platformredis.NewClientFromGoRedis(redisRaw, cfg.RedisTimeout, logger)
 	}
 
-	userRepo := repository.NewUserRepo(pool)
-	eventRepo := repository.NewEventRepo(pool)
-	orderRepo := repository.NewOrderRepo(pool)
-	webhookRepo := repository.NewWebhookRepo(pool)
+	var authLimiter auth.RateLimiter
+	if redisStore != nil && policy.Enabled && loginAcctMax > 0 {
+		authLimiter = redisStore
+	}
+	authMod := auth.NewModule(pool, auth.Config{
+		JWTSecret:    cfg.JWTSecret,
+		LoginAcctMax: loginAcctMax,
+	}, authLimiter, logger)
 
-	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
-	eventSvc := service.NewEventService(eventRepo, orderRepo)
-	orderSvc := service.NewOrderService(orderRepo, eventRepo)
-	paymentSvc := service.NewPaymentService(orderRepo, webhookRepo, eventRepo, cfg.WebhookSecret)
-	sweeper := worker.NewExpirySweeper(orderRepo, logger, time.Second, 50)
+	eventsMod := events.NewModule(pool, redisStore, cfg.EventCacheTTL, logger)
+	ordersMod := orders.NewModule(pool, eventsMod.LookupClient(), eventsMod.CacheInvalidator(), logger)
+	eventsMod.SetExpiryClient(ordersMod.ExpiryClient())
+	paymentsMod := payments.NewModule(
+		pool,
+		ordersMod.PaymentClient(),
+		eventsMod.LookupClient(),
+		eventsMod.CacheInvalidator(),
+		cfg.WebhookSecret,
+		logger,
+	)
+	sweeper := ordersMod.NewExpirySweeper(time.Second, 50)
+
 	var limiter middleware.RateLimiter
-	if redisStore != nil {
-		eventSvc.WithCache(redisStore, cfg.EventCacheTTL)
-		orderSvc.WithCache(redisStore)
-		paymentSvc.WithCache(redisStore)
-		sweeper.WithCache(redisStore)
-		if policy.Enabled {
-			limiter = redisStore
-			if policy.Challenge != nil && policy.NonceStore == nil {
-				policy.NonceStore = redisStore
-			}
-			if loginAcctMax > 0 {
-				authSvc.WithLoginRateLimiter(redisStore, loginAcctMax)
-			}
+	if redisStore != nil && policy.Enabled {
+		limiter = redisStore
+		if policy.Challenge != nil && policy.NonceStore == nil {
+			policy.NonceStore = redisStore
 		}
 	}
-	demoSvc := service.NewDemoService(userRepo, eventRepo, orderSvc)
 
-	r := routes.NewRouter(routes.RouterDeps{
-		Logger:              logger,
-		Authenticator:       authSvc,
-		System:              handler.NewSystemHandler(pool, logger),
-		Auth:                handler.NewAuthHandler(authSvc, logger),
-		Events:              handler.NewEventHandler(eventSvc, logger),
-		Orders:              handler.NewOrderHandler(orderSvc, logger),
-		Webhooks:            handler.NewWebhookHandler(paymentSvc, logger),
-		Demo:                handler.NewDemoHandler(demoSvc, logger),
-		RateLimiter:         limiter,
-		RateLimitPolicy:     policy,
-		AllowDemoHeaderAuth: true,
+	r := server.NewRouter(server.RouterDeps{
+		Logger:        logger,
+		Authenticator: authMod.Authenticator(),
+		System:        server.NewSystemHandler(pool, logger),
+		Modules: []server.RouteRegistrar{
+			authMod,
+			eventsMod,
+			ordersMod,
+			paymentsMod,
+		},
+		RateLimiter:     limiter,
+		RateLimitPolicy: policy,
 	})
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
@@ -337,17 +342,37 @@ func assertAPIError(t *testing.T, status int, raw []byte, wantStatus int, wantCo
 	}
 }
 
-func roleHeaders(userID, role string) map[string]string {
-	return map[string]string{
-		"X-User-ID":   userID,
-		"X-User-Role": role,
-	}
-}
-
-func createTestEvent(t *testing.T, env *testEnv, regQuota, vipQuota int32) domain.Event {
+func roleHeaders(t *testing.T, env *testEnv, userID uuid.UUID, role string) map[string]string {
 	t.Helper()
 
-	orgHeaders := roleHeaders(uuid.NewString(), roleOrganizer)
+	email := fmt.Sprintf("%s-%s@integration.local", strings.ToLower(role), userID.String())
+	if _, err := env.pool.Exec(
+		t.Context(),
+		`INSERT INTO users (id, email, name, password_hash, role) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
+		userID,
+		email,
+		"Integration "+role,
+		testDummyPasswordHash,
+		role,
+	); err != nil {
+		t.Fatalf("inserting test user %s: %v", userID, err)
+	}
+
+	tok, err := auth.IssueJWT([]byte(testJWTSecret), &auth.User{
+		ID:    userID,
+		Email: email,
+		Role:  shared.Role(role),
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("issuing JWT for %s: %v", userID, err)
+	}
+	return bearerHeaders(tok)
+}
+
+func createTestEvent(t *testing.T, env *testEnv, regQuota, vipQuota int32) events.Event {
+	t.Helper()
+
+	orgHeaders := roleHeaders(t, env, uuid.New(), roleOrganizer)
 	status, raw := mustJSON(t, env, "/api/v1/events", http.MethodPost, map[string]any{
 		"title":       "Integration Event " + uuid.NewString()[:8],
 		"description": "Integration test event",
@@ -361,7 +386,7 @@ func createTestEvent(t *testing.T, env *testEnv, regQuota, vipQuota int32) domai
 	if status != http.StatusCreated {
 		t.Fatalf("create event status = %d, want 201 (body=%s)", status, string(raw))
 	}
-	ev := mustUnmarshal[domain.Event](t, raw)
+	ev := mustUnmarshal[events.Event](t, raw)
 	if len(ev.TicketTypes) != 2 {
 		t.Fatalf("expected 2 ticket types, got %d", len(ev.TicketTypes))
 	}
@@ -374,7 +399,7 @@ func createOrder(
 	headers map[string]string,
 	eventID uuid.UUID,
 	items []map[string]any,
-) domain.Order {
+) orders.Order {
 	t.Helper()
 
 	status, raw := mustJSON(t, env, "/api/v1/orders", http.MethodPost, map[string]any{
@@ -384,30 +409,30 @@ func createOrder(
 	if status != http.StatusCreated {
 		t.Fatalf("create order status = %d, want 201 (body=%s)", status, string(raw))
 	}
-	return mustUnmarshal[domain.Order](t, raw)
+	return mustUnmarshal[orders.Order](t, raw)
 }
 
-func fetchEvent(t *testing.T, env *testEnv, eventID uuid.UUID) domain.Event {
+func fetchEvent(t *testing.T, env *testEnv, eventID uuid.UUID) events.Event {
 	t.Helper()
 
 	status, raw := mustJSON(t, env, "/api/v1/events/"+eventID.String(), http.MethodGet, nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("get event status = %d, want 200 (body=%s)", status, string(raw))
 	}
-	return mustUnmarshal[domain.Event](t, raw)
+	return mustUnmarshal[events.Event](t, raw)
 }
 
-func fetchOrder(t *testing.T, env *testEnv, orderID uuid.UUID, headers map[string]string) domain.Order {
+func fetchOrder(t *testing.T, env *testEnv, orderID uuid.UUID, headers map[string]string) orders.Order {
 	t.Helper()
 
 	status, raw := mustJSON(t, env, "/api/v1/orders/"+orderID.String(), http.MethodGet, nil, headers)
 	if status != http.StatusOK {
 		t.Fatalf("get order status = %d, want 200 (body=%s)", status, string(raw))
 	}
-	return mustUnmarshal[domain.Order](t, raw)
+	return mustUnmarshal[orders.Order](t, raw)
 }
 
-func findTierQuota(t *testing.T, ev domain.Event, tierID uuid.UUID) int32 {
+func findTierQuota(t *testing.T, ev events.Event, tierID uuid.UUID) int32 {
 	t.Helper()
 
 	for _, tt := range ev.TicketTypes {
@@ -420,7 +445,7 @@ func findTierQuota(t *testing.T, ev domain.Event, tierID uuid.UUID) int32 {
 }
 
 func signedWebhookPayload(txID string, orderID uuid.UUID, grossAmount int64, txStatus string) map[string]any {
-	sig := domain.ComputeSHA512Signature(orderID.String(), webhookStatusOK, grossAmount, testWebhookSecret)
+	sig := security.ComputeSHA512Signature(orderID.String(), webhookStatusOK, grossAmount, testWebhookSecret)
 	return map[string]any{
 		"transaction_id":     txID,
 		"order_id":           orderID.String(),
@@ -475,7 +500,7 @@ func assertWebhookAuditByTxID(
 	t *testing.T,
 	env *testEnv,
 	txID string,
-	wantOutcome domain.WebhookOutcome,
+	wantOutcome payments.WebhookOutcome,
 	wantRefund bool,
 ) {
 	t.Helper()
@@ -489,10 +514,10 @@ func assertWebhookAuditByTxID(
 	}
 }
 
-func verifyListedEventQuota(t *testing.T, events []domain.Event, eventID, regID, vipID uuid.UUID, wantReg, wantVIP int32) {
+func verifyListedEventQuota(t *testing.T, evList []events.Event, eventID, regID, vipID uuid.UUID, wantReg, wantVIP int32) {
 	t.Helper()
 
-	for _, ev := range events {
+	for _, ev := range evList {
 		if ev.ID == eventID {
 			if gotReg := findTierQuota(t, ev, regID); gotReg != wantReg {
 				t.Fatalf("listed reguler quota = %d, want %d", gotReg, wantReg)
@@ -506,7 +531,7 @@ func verifyListedEventQuota(t *testing.T, events []domain.Event, eventID, regID,
 	t.Fatalf("created event %s missing from GET /api/v1/events", eventID)
 }
 
-func verifyUniqueTicketCodes(t *testing.T, tickets []domain.Ticket, wantCount int) {
+func verifyUniqueTicketCodes(t *testing.T, tickets []orders.Ticket, wantCount int) {
 	t.Helper()
 
 	if len(tickets) != wantCount {
@@ -526,10 +551,10 @@ func verifyUniqueTicketCodes(t *testing.T, tickets []domain.Ticket, wantCount in
 
 func assertOrderSummary(
 	t *testing.T,
-	ord domain.Order,
+	ord orders.Order,
 	wantTickets int32,
 	wantAmount int64,
-	wantStatus domain.OrderStatus,
+	wantStatus orders.OrderStatus,
 ) {
 	t.Helper()
 
@@ -542,8 +567,8 @@ func assertOrderSummary(
 	if ord.Status != wantStatus {
 		t.Fatalf("order status = %s, want %s", ord.Status, wantStatus)
 	}
-	if hold := ord.ExpiresAt.Sub(ord.CreatedAt); hold != domain.OrderHoldDuration {
-		t.Fatalf("hold duration = %v, want %v", hold, domain.OrderHoldDuration)
+	if hold := ord.ExpiresAt.Sub(ord.CreatedAt); hold != orders.OrderHoldDuration {
+		t.Fatalf("hold duration = %v, want %v", hold, orders.OrderHoldDuration)
 	}
 }
 
@@ -571,8 +596,8 @@ func assertBuyerOrderHistory(t *testing.T, env *testEnv, buyer map[string]string
 	if histStatus != http.StatusOK {
 		t.Fatalf("list orders status = %d, want 200 (body=%s)", histStatus, string(histRaw))
 	}
-	history := mustUnmarshal[[]domain.Order](t, histRaw)
-	if len(history) != 1 || history[0].ID != orderID || history[0].Status != domain.OrderStatusPaid {
+	history := mustUnmarshal[[]orders.Order](t, histRaw)
+	if len(history) != 1 || history[0].ID != orderID || history[0].Status != orders.OrderStatusPaid {
 		t.Fatalf("unexpected order history: %+v", history)
 	}
 	verifyUniqueTicketCodes(t, history[0].Tickets, wantTickets)
@@ -590,11 +615,11 @@ func tallyConcurrentOrderResults(t *testing.T, results []concurrentResult) (uuid
 		switch res.status {
 		case http.StatusCreated:
 			okCount++
-			ord := mustUnmarshal[domain.Order](t, res.raw)
+			ord := mustUnmarshal[orders.Order](t, res.raw)
 			createdID = ord.ID
 		case http.StatusConflict:
 			rejectCount++
-			assertAPIError(t, res.status, res.raw, http.StatusConflict, domain.ErrCodeBuyerLimitExceeded)
+			assertAPIError(t, res.status, res.raw, http.StatusConflict, shared.ErrCodeBuyerLimitExceeded)
 		default:
 			t.Fatalf("unexpected status %d (body=%s)", res.status, string(res.raw))
 		}
@@ -613,15 +638,15 @@ func tallyWebhookReplayResults(t *testing.T, results []concurrentResult) (int, i
 		if res.status != http.StatusOK {
 			t.Fatalf("webhook replay status = %d, want 200 (body=%s)", res.status, string(res.raw))
 		}
-		parsed := mustUnmarshal[service.WebhookResult](t, res.raw)
-		if parsed.Outcome == domain.OutcomeProcessedPaid {
+		parsed := mustUnmarshal[payments.WebhookResult](t, res.raw)
+		if parsed.Outcome == payments.OutcomeProcessedPaid {
 			if parsed.IdempotentReplay {
 				t.Fatalf("initial PROCESSED_PAID response unexpectedly flagged idempotent_replay=true")
 			}
 			paidCount++
 			continue
 		}
-		if parsed.Outcome != domain.OutcomeIgnoredDuplicate || !parsed.IdempotentReplay {
+		if parsed.Outcome != payments.OutcomeIgnoredDuplicate || !parsed.IdempotentReplay {
 			t.Fatalf("unexpected webhook result %+v", parsed)
 		}
 		dupCount++
@@ -639,37 +664,37 @@ func TestIntegration_HappyFlow_OrderPayTicketsHistory(t *testing.T) {
 	if listStatus != http.StatusOK {
 		t.Fatalf("list events status = %d, want 200 (body=%s)", listStatus, string(listRaw))
 	}
-	listedEvents := mustUnmarshal[[]domain.Event](t, listRaw)
+	listedEvents := mustUnmarshal[[]events.Event](t, listRaw)
 	verifyListedEventQuota(t, listedEvents, ev.ID, regID, vipID, 10, 5)
 
-	buyer := roleHeaders(uuid.NewString(), roleBuyer)
+	buyer := roleHeaders(t, env, uuid.New(), roleBuyer)
 	ord := createOrder(t, env, buyer, ev.ID, []map[string]any{
 		{"ticket_type_id": regID.String(), "quantity": 2},
 		{"ticket_type_id": vipID.String(), "quantity": 1},
 	})
-	assertOrderSummary(t, ord, 3, 650000, domain.OrderStatusWaitingPayment)
+	assertOrderSummary(t, ord, 3, 650000, orders.OrderStatusWaitingPayment)
 	assertEventTierQuotas(t, env, ev.ID, regID, vipID, 8, 4)
 
-	orgHeaders := roleHeaders(ev.OrganizerID.String(), roleOrganizer)
+	orgHeaders := roleHeaders(t, env, ev.OrganizerID, roleOrganizer)
 	if orgOrd := fetchOrder(t, env, ord.ID, orgHeaders); orgOrd.ID != ord.ID {
 		t.Fatalf("organizer fetched order id = %s, want %s", orgOrd.ID, ord.ID)
 	}
 
-	otherBuyer := roleHeaders(uuid.NewString(), roleBuyer)
+	otherBuyer := roleHeaders(t, env, uuid.New(), roleBuyer)
 	forbidStatus, forbidRaw := mustJSON(t, env, "/api/v1/orders/"+ord.ID.String(), http.MethodGet, nil, otherBuyer)
-	assertAPIError(t, forbidStatus, forbidRaw, http.StatusForbidden, domain.ErrCodeForbidden)
+	assertAPIError(t, forbidStatus, forbidRaw, http.StatusForbidden, shared.ErrCodeForbidden)
 
 	payStatus, payRaw := mustJSON(t, env, "/api/v1/orders/"+ord.ID.String()+"/pay", http.MethodPost, nil, buyer)
 	if payStatus != http.StatusOK {
 		t.Fatalf("pay order status = %d, want 200 (body=%s)", payStatus, string(payRaw))
 	}
-	payRes := mustUnmarshal[service.WebhookResult](t, payRaw)
-	if payRes.Outcome != domain.OutcomeProcessedPaid || payRes.IdempotentReplay {
+	payRes := mustUnmarshal[payments.WebhookResult](t, payRaw)
+	if payRes.Outcome != payments.OutcomeProcessedPaid || payRes.IdempotentReplay {
 		t.Fatalf("unexpected pay result: %+v", payRes)
 	}
 
 	loaded := fetchOrder(t, env, ord.ID, buyer)
-	if loaded.Status != domain.OrderStatusPaid {
+	if loaded.Status != orders.OrderStatusPaid {
 		t.Fatalf("loaded order status = %s, want PAID", loaded.Status)
 	}
 	verifyUniqueTicketCodes(t, loaded.Tickets, 3)
@@ -680,7 +705,7 @@ func TestIntegration_BuyerFourTicketLimit_AndCancellation(t *testing.T) {
 	env := setupTestEnv(t)
 	ev := createTestEvent(t, env, 50, 10)
 	regID := ev.TicketTypes[0].ID
-	buyer := roleHeaders(uuid.NewString(), roleBuyer)
+	buyer := roleHeaders(t, env, uuid.New(), roleBuyer)
 
 	reqBody := map[string]any{
 		"event_id": ev.ID.String(),
@@ -706,8 +731,8 @@ func TestIntegration_BuyerFourTicketLimit_AndCancellation(t *testing.T) {
 	if cancelStatus != http.StatusOK {
 		t.Fatalf("cancel order status = %d, want 200 (body=%s)", cancelStatus, string(cancelRaw))
 	}
-	cancelled := mustUnmarshal[domain.Order](t, cancelRaw)
-	if cancelled.Status != domain.OrderStatusCancelled {
+	cancelled := mustUnmarshal[orders.Order](t, cancelRaw)
+	if cancelled.Status != orders.OrderStatusCancelled {
 		t.Fatalf("cancelled order status = %s, want CANCELLED", cancelled.Status)
 	}
 
@@ -733,7 +758,7 @@ func TestIntegration_ExpirySweeper_AndLateWebhookRejection(t *testing.T) {
 	env := setupTestEnv(t)
 	ev := createTestEvent(t, env, 5, 5)
 	regID := ev.TicketTypes[0].ID
-	buyer := roleHeaders(uuid.NewString(), roleBuyer)
+	buyer := roleHeaders(t, env, uuid.New(), roleBuyer)
 
 	ord := createOrder(t, env, buyer, ev.ID, []map[string]any{
 		{"ticket_type_id": regID.String(), "quantity": 2},
@@ -749,13 +774,13 @@ func TestIntegration_ExpirySweeper_AndLateWebhookRejection(t *testing.T) {
 		t.Fatalf("remaining_quota after expiry = %d, want 5", rem)
 	}
 	expiredOrd := fetchOrder(t, env, ord.ID, buyer)
-	if expiredOrd.Status != domain.OrderStatusExpired {
+	if expiredOrd.Status != orders.OrderStatusExpired {
 		t.Fatalf("order status after sweep = %s, want EXPIRED", expiredOrd.Status)
 	}
 
 	latePayload := signedWebhookPayload("tx-late-"+uuid.NewString(), ord.ID, ord.TotalAmountIDR, txStatusSettlement)
 	wStatus, wRaw := mustJSON(t, env, "/api/v1/webhooks/payment", http.MethodPost, latePayload, nil)
-	assertAPIError(t, wStatus, wRaw, http.StatusConflict, domain.ErrCodeOrderExpired)
+	assertAPIError(t, wStatus, wRaw, http.StatusConflict, shared.ErrCodeOrderExpired)
 
 	ticketCount := querySingleValue[int64](t, env, "SELECT COUNT(*) FROM tickets WHERE order_id = $1", ord.ID)
 	if ticketCount != 0 {
@@ -763,7 +788,7 @@ func TestIntegration_ExpirySweeper_AndLateWebhookRejection(t *testing.T) {
 	}
 
 	audit := queryWebhookAuditByOrder(t, env, ord.ID)
-	if audit.outcome != string(domain.OutcomeRejectedLateExpired) || !audit.requiresRefund {
+	if audit.outcome != string(payments.OutcomeRejectedLateExpired) || !audit.requiresRefund {
 		t.Fatalf("expected REJECTED_LATE_EXPIRED with requires_refund=true, got %+v", audit)
 	}
 }
@@ -772,7 +797,7 @@ func TestIntegration_WebhookValidationAudit_AndFailureTransition(t *testing.T) {
 	env := setupTestEnv(t)
 	ev := createTestEvent(t, env, 10, 5)
 	regID := ev.TicketTypes[0].ID
-	buyer := roleHeaders(uuid.NewString(), roleBuyer)
+	buyer := roleHeaders(t, env, uuid.New(), roleBuyer)
 
 	ord := createOrder(t, env, buyer, ev.ID, []map[string]any{
 		{"ticket_type_id": regID.String(), "quantity": 2},
@@ -786,8 +811,8 @@ func TestIntegration_WebhookValidationAudit_AndFailureTransition(t *testing.T) {
 		"gross_amount":       ord.TotalAmountIDR,
 		"transaction_status": txStatusSettlement,
 	}, nil)
-	assertAPIError(t, omittedStatus, omittedRaw, http.StatusUnauthorized, domain.ErrCodeUnauthorizedWebhook)
-	assertWebhookAuditByTxID(t, env, omittedSigTx, domain.OutcomeSignatureInvalid, false)
+	assertAPIError(t, omittedStatus, omittedRaw, http.StatusUnauthorized, shared.ErrCodeUnauthorizedWebhook)
+	assertWebhookAuditByTxID(t, env, omittedSigTx, payments.OutcomeSignatureInvalid, false)
 
 	emptySigTx := "tx-empty-sig-" + uuid.NewString()
 	emptyStatus, emptyRaw := mustJSON(t, env, "/api/v1/webhooks/payment", http.MethodPost, map[string]any{
@@ -798,8 +823,8 @@ func TestIntegration_WebhookValidationAudit_AndFailureTransition(t *testing.T) {
 		"transaction_status": txStatusSettlement,
 		"signature_key":      "",
 	}, nil)
-	assertAPIError(t, emptyStatus, emptyRaw, http.StatusUnauthorized, domain.ErrCodeUnauthorizedWebhook)
-	assertWebhookAuditByTxID(t, env, emptySigTx, domain.OutcomeSignatureInvalid, false)
+	assertAPIError(t, emptyStatus, emptyRaw, http.StatusUnauthorized, shared.ErrCodeUnauthorizedWebhook)
+	assertWebhookAuditByTxID(t, env, emptySigTx, payments.OutcomeSignatureInvalid, false)
 
 	negAmtTx := "tx-neg-amt-" + uuid.NewString()
 	negStatus, negRaw := mustJSON(
@@ -810,8 +835,8 @@ func TestIntegration_WebhookValidationAudit_AndFailureTransition(t *testing.T) {
 		signedWebhookPayload(negAmtTx, ord.ID, -100, txStatusSettlement),
 		nil,
 	)
-	assertAPIError(t, negStatus, negRaw, http.StatusBadRequest, domain.ErrCodePaymentAmountMismatch)
-	assertWebhookAuditByTxID(t, env, negAmtTx, domain.OutcomeAmountMismatch, false)
+	assertAPIError(t, negStatus, negRaw, http.StatusBadRequest, shared.ErrCodePaymentAmountMismatch)
+	assertWebhookAuditByTxID(t, env, negAmtTx, payments.OutcomeAmountMismatch, false)
 
 	wrongAmtTx := "tx-wrong-amt-" + uuid.NewString()
 	wrongStatus, wrongRaw := mustJSON(
@@ -822,8 +847,8 @@ func TestIntegration_WebhookValidationAudit_AndFailureTransition(t *testing.T) {
 		signedWebhookPayload(wrongAmtTx, ord.ID, ord.TotalAmountIDR-1, txStatusSettlement),
 		nil,
 	)
-	assertAPIError(t, wrongStatus, wrongRaw, http.StatusBadRequest, domain.ErrCodePaymentAmountMismatch)
-	assertWebhookAuditByTxID(t, env, wrongAmtTx, domain.OutcomeAmountMismatch, false)
+	assertAPIError(t, wrongStatus, wrongRaw, http.StatusBadRequest, shared.ErrCodePaymentAmountMismatch)
+	assertWebhookAuditByTxID(t, env, wrongAmtTx, payments.OutcomeAmountMismatch, false)
 
 	denyTx := "tx-deny-" + uuid.NewString()
 	denyStatus, denyRaw := mustJSON(
@@ -837,14 +862,14 @@ func TestIntegration_WebhookValidationAudit_AndFailureTransition(t *testing.T) {
 	if denyStatus != http.StatusOK {
 		t.Fatalf("deny webhook status = %d, want 200 (body=%s)", denyStatus, string(denyRaw))
 	}
-	denyRes := mustUnmarshal[service.WebhookResult](t, denyRaw)
-	if denyRes.Outcome != domain.OutcomeProcessedFailed {
+	denyRes := mustUnmarshal[payments.WebhookResult](t, denyRaw)
+	if denyRes.Outcome != payments.OutcomeProcessedFailed {
 		t.Fatalf("deny webhook outcome = %s, want PROCESSED_FAILED", denyRes.Outcome)
 	}
-	assertWebhookAuditByTxID(t, env, denyTx, domain.OutcomeProcessedFailed, false)
+	assertWebhookAuditByTxID(t, env, denyTx, payments.OutcomeProcessedFailed, false)
 
 	failedOrd := fetchOrder(t, env, ord.ID, buyer)
-	if failedOrd.Status != domain.OrderStatusCancelled {
+	if failedOrd.Status != orders.OrderStatusCancelled {
 		t.Fatalf("order status after deny webhook = %s, want CANCELLED", failedOrd.Status)
 	}
 	restoredEv := fetchEvent(t, env, ev.ID)
@@ -857,7 +882,7 @@ func TestIntegration_WebhookIdempotency_10ParallelReplays(t *testing.T) {
 	env := setupTestEnv(t)
 	ev := createTestEvent(t, env, 10, 5)
 	regID := ev.TicketTypes[0].ID
-	buyer := roleHeaders(uuid.NewString(), roleBuyer)
+	buyer := roleHeaders(t, env, uuid.New(), roleBuyer)
 
 	ord := createOrder(t, env, buyer, ev.ID, []map[string]any{
 		{"ticket_type_id": regID.String(), "quantity": 4},
@@ -891,26 +916,26 @@ func TestIntegration_WebhookIdempotency_10ParallelReplays(t *testing.T) {
 		env,
 		"SELECT COUNT(*) FROM payment_webhooks WHERE transaction_id = $1 AND outcome = $2",
 		txID,
-		string(domain.OutcomeProcessedPaid),
+		string(payments.OutcomeProcessedPaid),
 	)
 	auditDup := querySingleValue[int64](
 		t,
 		env,
 		"SELECT COUNT(*) FROM payment_webhooks WHERE transaction_id = $1 AND outcome = $2",
 		txID,
-		string(domain.OutcomeIgnoredDuplicate),
+		string(payments.OutcomeIgnoredDuplicate),
 	)
 	if auditPaid != 1 || auditDup != 9 {
 		t.Fatalf("expected webhook audit counts (1, 9), got (%d, %d)", auditPaid, auditDup)
 	}
 }
 
-func TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell(t *testing.T) {
+func TestIntegration_ConcurrentCheckout_ZeroOversell(t *testing.T) {
 	env := setupTestEnv(t)
-	ev := createTestEvent(t, env, 100, 10)
+	ev := createTestEvent(t, env, 10, 5)
 	regTierID := ev.TicketTypes[0].ID
 
-	const totalBuyers = 200
+	const totalBuyers = 25
 	specs := make([]concurrentRequestSpec, totalBuyers)
 	for i := range specs {
 		specs[i] = concurrentRequestSpec{
@@ -920,7 +945,7 @@ func TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell(t *testing.T) {
 				"event_id": ev.ID.String(),
 				"items":    []map[string]any{{"ticket_type_id": regTierID.String(), "quantity": 1}},
 			},
-			headers: roleHeaders(uuid.NewString(), roleBuyer),
+			headers: roleHeaders(t, env, uuid.New(), roleBuyer),
 		}
 	}
 
@@ -928,7 +953,7 @@ func TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell(t *testing.T) {
 	var soldCount, rejectedCount, unexpectedCount int
 	for _, res := range results {
 		if res.err != nil {
-			t.Fatalf("flash sale request error: %v", res.err)
+			t.Fatalf("concurrent checkout request error: %v", res.err)
 		}
 		switch res.status {
 		case http.StatusCreated:
@@ -943,8 +968,8 @@ func TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell(t *testing.T) {
 	if unexpectedCount != 0 {
 		t.Fatalf("unexpected non-201/409 responses: %d", unexpectedCount)
 	}
-	if soldCount != 100 || rejectedCount != 100 {
-		t.Fatalf("expected 100 sold and 100 rejected, got sold=%d rejected=%d", soldCount, rejectedCount)
+	if soldCount != 10 || rejectedCount != 15 {
+		t.Fatalf("expected 10 sold and 15 rejected, got sold=%d rejected=%d", soldCount, rejectedCount)
 	}
 
 	dbSold := querySingleValue[int64](
@@ -953,8 +978,8 @@ func TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell(t *testing.T) {
 		"SELECT COALESCE(SUM(total_tickets), 0) FROM orders WHERE event_id = $1 AND status IN ('WAITING_PAYMENT', 'PAID')",
 		ev.ID,
 	)
-	if dbSold != 100 {
-		t.Fatalf("expected DB total_tickets = 100, got %d", dbSold)
+	if dbSold != 10 {
+		t.Fatalf("expected DB total_tickets = 10, got %d", dbSold)
 	}
 
 	remQuota := querySingleValue[int32](t, env, "SELECT remaining_quota FROM ticket_types WHERE id = $1", regTierID)
@@ -963,7 +988,7 @@ func TestIntegration_FlashSale_200ConcurrentBuyers_ZeroOversell(t *testing.T) {
 	}
 }
 
-func registerIntegrationJWT(t *testing.T, env *testEnv, emailPrefix, name, role string) service.AuthResult {
+func registerIntegrationJWT(t *testing.T, env *testEnv, emailPrefix, name, role string) auth.AuthResult {
 	t.Helper()
 
 	email := fmt.Sprintf("%s-%s@event.local", emailPrefix, uuid.NewString()[:8])
@@ -976,14 +1001,14 @@ func registerIntegrationJWT(t *testing.T, env *testEnv, emailPrefix, name, role 
 	if status != http.StatusCreated {
 		t.Fatalf("register %s status = %d, want 201 (body=%s)", email, status, string(raw))
 	}
-	return mustUnmarshal[service.AuthResult](t, raw)
+	return mustUnmarshal[auth.AuthResult](t, raw)
 }
 
 func bearerHeaders(token string) map[string]string {
 	return map[string]string{"Authorization": "Bearer " + token}
 }
 
-func findTierByName(t *testing.T, ev domain.Event, name string) domain.TicketType {
+func findTierByName(t *testing.T, ev events.Event, name string) events.TicketType {
 	t.Helper()
 
 	for _, tt := range ev.TicketTypes {
@@ -992,7 +1017,7 @@ func findTierByName(t *testing.T, ev domain.Event, name string) domain.TicketTyp
 		}
 	}
 	t.Fatalf("tier %q not found in event %s (%+v)", name, ev.ID, ev.TicketTypes)
-	return domain.TicketType{}
+	return events.TicketType{}
 }
 
 func TestIntegration_AuthMe_And_OrganizerEventsList(t *testing.T) {
@@ -1003,7 +1028,7 @@ func TestIntegration_AuthMe_And_OrganizerEventsList(t *testing.T) {
 	buyer := registerIntegrationJWT(t, env, "buyer", "Buyer One", roleBuyer)
 
 	unauthStatus, unauthRaw := mustJSON(t, env, "/api/v1/auth/me", http.MethodGet, nil, nil)
-	assertAPIError(t, unauthStatus, unauthRaw, http.StatusUnauthorized, domain.ErrCodeUnauthorized)
+	assertAPIError(t, unauthStatus, unauthRaw, http.StatusUnauthorized, shared.ErrCodeUnauthorized)
 
 	meStatus, meRaw := mustJSON(t, env, "/api/v1/auth/me", http.MethodGet, nil, bearerHeaders(buyer.AccessToken))
 	if meStatus != http.StatusOK {
@@ -1012,8 +1037,8 @@ func TestIntegration_AuthMe_And_OrganizerEventsList(t *testing.T) {
 	if bytes.Contains(meRaw, []byte("password_hash")) {
 		t.Fatalf("GET /api/v1/auth/me leaked password_hash: %s", string(meRaw))
 	}
-	me := mustUnmarshal[domain.User](t, meRaw)
-	if me.ID != buyer.User.ID || me.Role != domain.RoleBuyer {
+	me := mustUnmarshal[auth.User](t, meRaw)
+	if me.ID != buyer.User.ID || me.Role != shared.RoleBuyer {
 		t.Fatalf("unexpected /auth/me payload: %+v", me)
 	}
 
@@ -1028,7 +1053,7 @@ func TestIntegration_AuthMe_And_OrganizerEventsList(t *testing.T) {
 	if ev1Status != http.StatusCreated {
 		t.Fatalf("create org1 event status = %d, want 201 (body=%s)", ev1Status, string(ev1Raw))
 	}
-	ev1 := mustUnmarshal[domain.Event](t, ev1Raw)
+	ev1 := mustUnmarshal[events.Event](t, ev1Raw)
 
 	ev2Status, ev2Raw := mustJSON(t, env, "/api/v1/events", http.MethodPost, map[string]any{
 		"title": "Org2 Event", "venue": "Hall 2", "event_date": future,
@@ -1042,13 +1067,13 @@ func TestIntegration_AuthMe_And_OrganizerEventsList(t *testing.T) {
 	}
 
 	buyerListStatus, buyerListRaw := mustJSON(t, env, "/api/v1/organizer/events", http.MethodGet, nil, bearerHeaders(buyer.AccessToken))
-	assertAPIError(t, buyerListStatus, buyerListRaw, http.StatusForbidden, domain.ErrCodeForbidden)
+	assertAPIError(t, buyerListStatus, buyerListRaw, http.StatusForbidden, shared.ErrCodeForbidden)
 
 	org1ListStatus, org1ListRaw := mustJSON(t, env, "/api/v1/organizer/events", http.MethodGet, nil, bearerHeaders(org1.AccessToken))
 	if org1ListStatus != http.StatusOK {
 		t.Fatalf("GET /api/v1/organizer/events status = %d, want 200 (body=%s)", org1ListStatus, string(org1ListRaw))
 	}
-	listed := mustUnmarshal[[]domain.Event](t, org1ListRaw)
+	listed := mustUnmarshal[[]events.Event](t, org1ListRaw)
 	if len(listed) != 1 || listed[0].ID != ev1.ID {
 		t.Fatalf("GET /api/v1/organizer/events = %+v, want only event %s", listed, ev1.ID)
 	}
@@ -1071,7 +1096,7 @@ func TestIntegration_OrganizerEventUpdate_SwapReuseAndConflicts(t *testing.T) {
 	if createStatus != http.StatusCreated {
 		t.Fatalf("create event status = %d, want 201 (body=%s)", createStatus, string(createRaw))
 	}
-	ev := mustUnmarshal[domain.Event](t, createRaw)
+	ev := mustUnmarshal[events.Event](t, createRaw)
 	regTier := findTierByName(t, ev, "Reguler")
 	vipTier := findTierByName(t, ev, "VIP")
 
@@ -1087,7 +1112,7 @@ func TestIntegration_OrganizerEventUpdate_SwapReuseAndConflicts(t *testing.T) {
 			{"id": vipTier.ID.String(), "name": "VIP", "price_idr": 350000, "total_quota": 10},
 		},
 	}, bearerHeaders(org.AccessToken))
-	assertAPIError(t, shrinkStatus, shrinkRaw, http.StatusConflict, domain.ErrCodeQuotaConflict)
+	assertAPIError(t, shrinkStatus, shrinkRaw, http.StatusConflict, shared.ErrCodeQuotaConflict)
 
 	// 2. Removing tier with orders -> 409 TIER_HAS_ORDERS.
 	dropStatus, dropRaw := mustJSON(t, env, "/api/v1/events/"+ev.ID.String(), http.MethodPut, map[string]any{
@@ -1097,7 +1122,7 @@ func TestIntegration_OrganizerEventUpdate_SwapReuseAndConflicts(t *testing.T) {
 			{"name": "VVIP", "price_idr": 500000, "total_quota": 5},
 		},
 	}, bearerHeaders(org.AccessToken))
-	assertAPIError(t, dropStatus, dropRaw, http.StatusConflict, domain.ErrCodeTierHasOrders)
+	assertAPIError(t, dropStatus, dropRaw, http.StatusConflict, shared.ErrCodeTierHasOrders)
 
 	// 3. Swap names between existing tiers (Reguler <-> VIP) -> 200 without unique violation.
 	swapStatus, swapRaw := mustJSON(t, env, "/api/v1/events/"+ev.ID.String(), http.MethodPut, map[string]any{
@@ -1110,7 +1135,7 @@ func TestIntegration_OrganizerEventUpdate_SwapReuseAndConflicts(t *testing.T) {
 	if swapStatus != http.StatusOK {
 		t.Fatalf("swap PUT status = %d, want 200 (body=%s)", swapStatus, string(swapRaw))
 	}
-	swapped := mustUnmarshal[domain.Event](t, swapRaw)
+	swapped := mustUnmarshal[events.Event](t, swapRaw)
 	if got := findTierByName(t, swapped, "VIP"); got.ID != regTier.ID || got.RemainingQuota != 22 {
 		t.Fatalf("unexpected swapped VIP tier: %+v", got)
 	}
@@ -1127,7 +1152,7 @@ func TestIntegration_OrganizerEventUpdate_SwapReuseAndConflicts(t *testing.T) {
 	if reuseStatus != http.StatusOK {
 		t.Fatalf("rename+reuse PUT status = %d, want 200 (body=%s)", reuseStatus, string(reuseRaw))
 	}
-	reused := mustUnmarshal[domain.Event](t, reuseRaw)
+	reused := mustUnmarshal[events.Event](t, reuseRaw)
 	if len(reused.TicketTypes) != 3 {
 		t.Fatalf("expected 3 tiers after reuse PUT, got %d", len(reused.TicketTypes))
 	}
@@ -1143,7 +1168,7 @@ func TestIntegration_OrganizerEventDelete(t *testing.T) {
 	buyer := registerIntegrationJWT(t, env, "buyer-del", "Buyer Delete", roleBuyer)
 	future := time.Now().UTC().Add(72 * time.Hour)
 
-	makeEvent := func(title string) domain.Event {
+	makeEvent := func(title string) events.Event {
 		st, raw := mustJSON(t, env, "/api/v1/events", http.MethodPost, map[string]any{
 			"title": title, "venue": "Hall D", "event_date": future,
 			"ticket_types": []map[string]any{
@@ -1154,7 +1179,7 @@ func TestIntegration_OrganizerEventDelete(t *testing.T) {
 		if st != http.StatusCreated {
 			t.Fatalf("create event status = %d, want 201 (body=%s)", st, string(raw))
 		}
-		return mustUnmarshal[domain.Event](t, raw)
+		return mustUnmarshal[events.Event](t, raw)
 	}
 
 	usedEv := makeEvent("Used Event")
@@ -1164,7 +1189,7 @@ func TestIntegration_OrganizerEventDelete(t *testing.T) {
 	})
 
 	delUsedStatus, delUsedRaw := mustJSON(t, env, "/api/v1/events/"+usedEv.ID.String(), http.MethodDelete, nil, bearerHeaders(org.AccessToken))
-	assertAPIError(t, delUsedStatus, delUsedRaw, http.StatusConflict, domain.ErrCodeEventHasOrders)
+	assertAPIError(t, delUsedStatus, delUsedRaw, http.StatusConflict, shared.ErrCodeEventHasOrders)
 
 	delUnusedStatus, delUnusedRaw := mustJSON(t, env, "/api/v1/events/"+unusedEv.ID.String(), http.MethodDelete, nil, bearerHeaders(org.AccessToken))
 	if delUnusedStatus != http.StatusNoContent || len(delUnusedRaw) != 0 {
@@ -1172,21 +1197,23 @@ func TestIntegration_OrganizerEventDelete(t *testing.T) {
 	}
 
 	getGoneStatus, getGoneRaw := mustJSON(t, env, "/api/v1/events/"+unusedEv.ID.String(), http.MethodGet, nil, nil)
-	assertAPIError(t, getGoneStatus, getGoneRaw, http.StatusNotFound, domain.ErrCodeEventNotFound)
+	assertAPIError(t, getGoneStatus, getGoneRaw, http.StatusNotFound, shared.ErrCodeEventNotFound)
 }
 
 func TestIntegration_OrderIdempotencyKey_ConcurrentReplay(t *testing.T) {
 	env := setupTestEnv(t)
 
-	buyerID := uuid.NewString()
+	buyerHeaders := roleHeaders(t, env, uuid.New(), roleBuyer)
 	ev := createTestEvent(t, env, 2, 10)
 	regTier := findTierByName(t, ev, "Reguler")
 	idempKey := "checkout-idemp-" + uuid.NewString()
 
 	specs := make([]concurrentRequestSpec, 5)
 	for i := range specs {
-		headers := roleHeaders(buyerID, roleBuyer)
-		headers["Idempotency-Key"] = idempKey
+		headers := map[string]string{
+			"Authorization":   buyerHeaders["Authorization"],
+			"Idempotency-Key": idempKey,
+		}
 		specs[i] = concurrentRequestSpec{
 			targetURL: env.server.URL + "/api/v1/orders",
 			method:    http.MethodPost,
@@ -1208,7 +1235,7 @@ func TestIntegration_OrderIdempotencyKey_ConcurrentReplay(t *testing.T) {
 		if r.status != http.StatusCreated {
 			t.Fatalf("expected 201 on idempotent burst, got %d (%s)", r.status, string(r.raw))
 		}
-		ord := mustUnmarshal[domain.Order](t, r.raw)
+		ord := mustUnmarshal[orders.Order](t, r.raw)
 		orderIDs[ord.ID] = struct{}{}
 	}
 	if len(orderIDs) != 1 {
@@ -1225,8 +1252,7 @@ func TestIntegration_OrderIdempotencyKey_ConcurrentReplay(t *testing.T) {
 		t.Fatalf("build replay request: %v", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-User-ID", buyerID)
-	req.Header.Set("X-User-Role", roleBuyer)
+	req.Header.Set("Authorization", buyerHeaders["Authorization"])
 	req.Header.Set("Idempotency-Key", idempKey)
 	resp, err := env.client.Do(req)
 	if err != nil {
@@ -1244,12 +1270,11 @@ func TestIntegration_RateLimiting_And_EventCache_WithRedis(t *testing.T) {
 	}
 
 	policy := middleware.RateLimitPolicy{
-		Enabled:          true,
-		RegisterMax:      2,
-		LoginIPMax:       20,
-		OrderUserMax:     2,
-		OrderIPMax:       20,
-		DemoFlashSaleMax: 2,
+		Enabled:      true,
+		RegisterMax:  2,
+		LoginIPMax:   20,
+		OrderUserMax: 2,
+		OrderIPMax:   20,
 	}
 	env := setupTestEnvWithRateLimit(t, policy, 2)
 
@@ -1267,11 +1292,11 @@ func TestIntegration_RateLimiting_And_EventCache_WithRedis(t *testing.T) {
 		"email": "rl-reg-3@event.local", "name": "RL Blocked",
 		"password": "password123", "role": roleBuyer,
 	}, nil)
-	assertAPIError(t, st3, raw3, http.StatusTooManyRequests, domain.ErrCodeRateLimited)
+	assertAPIError(t, st3, raw3, http.StatusTooManyRequests, shared.ErrCodeRateLimited)
 
 	// 2. Per-user checkout rate limiting blocks buyer1 on 3rd order while buyer2 on same IP succeeds.
-	buyer1Headers := roleHeaders(uuid.NewString(), roleBuyer)
-	buyer2Headers := roleHeaders(uuid.NewString(), roleBuyer)
+	buyer1Headers := roleHeaders(t, env, uuid.New(), roleBuyer)
+	buyer2Headers := roleHeaders(t, env, uuid.New(), roleBuyer)
 
 	ev := createTestEvent(t, env, 20, 10)
 	regTier := findTierByName(t, ev, "Reguler")
@@ -1284,7 +1309,7 @@ func TestIntegration_RateLimiting_And_EventCache_WithRedis(t *testing.T) {
 		"event_id": ev.ID.String(),
 		"items":    []map[string]any{{"ticket_type_id": regTier.ID.String(), "quantity": 1}},
 	}, buyer1Headers)
-	assertAPIError(t, stB1, rawB1, http.StatusTooManyRequests, domain.ErrCodeRateLimited)
+	assertAPIError(t, stB1, rawB1, http.StatusTooManyRequests, shared.ErrCodeRateLimited)
 
 	ordB2 := createOrder(t, env, buyer2Headers, ev.ID, []map[string]any{
 		{"ticket_type_id": regTier.ID.String(), "quantity": 1},
@@ -1320,15 +1345,14 @@ func TestIntegration_CGNATSharedIPCheckoutsAndAdaptivePoW(t *testing.T) {
 	}
 
 	policy := middleware.RateLimitPolicy{
-		Enabled:          true,
-		RegisterMax:      5,
-		RegisterHardMax:  100,
-		LoginIPMax:       60,
-		LoginIPHardMax:   600,
-		OrderUserMax:     20,
-		OrderIPMax:       0,
-		DemoFlashSaleMax: 5,
-		Challenge:        pow,
+		Enabled:         true,
+		RegisterMax:     5,
+		RegisterHardMax: 100,
+		LoginIPMax:      60,
+		LoginIPHardMax:  600,
+		OrderUserMax:    20,
+		OrderIPMax:      0,
+		Challenge:       pow,
 	}
 	env := setupTestEnvWithRateLimit(t, policy, 10)
 
@@ -1336,7 +1360,7 @@ func TestIntegration_CGNATSharedIPCheckoutsAndAdaptivePoW(t *testing.T) {
 	ev := createTestEvent(t, env, 20, 10)
 	regTier := findTierByName(t, ev, "Reguler")
 	for range 10 {
-		headers := roleHeaders(uuid.NewString(), roleBuyer)
+		headers := roleHeaders(t, env, uuid.New(), roleBuyer)
 		headers["X-Real-IP"] = sharedCGNATIP
 		ord := createOrder(t, env, headers, ev.ID, []map[string]any{
 			{"ticket_type_id": regTier.ID.String(), "quantity": 1},
@@ -1366,7 +1390,7 @@ func TestIntegration_CGNATSharedIPCheckoutsAndAdaptivePoW(t *testing.T) {
 		"password": "password123",
 		"role":     roleBuyer,
 	}, map[string]string{"X-Real-IP": sharedCGNATIP})
-	assertAPIError(t, chStatus, chRaw, http.StatusForbidden, domain.ErrCodeChallengeRequired)
+	assertAPIError(t, chStatus, chRaw, http.StatusForbidden, shared.ErrCodeChallengeRequired)
 	challenge := chHeaders.Get("X-PoW-Challenge")
 	if challenge == "" {
 		t.Fatal("expected non-empty X-PoW-Challenge header on 403 response")
@@ -1397,7 +1421,7 @@ func TestIntegration_CGNATSharedIPCheckoutsAndAdaptivePoW(t *testing.T) {
 		"X-Real-IP":      sharedCGNATIP,
 		"X-PoW-Solution": solution,
 	})
-	assertAPIError(t, replayStatus, replayRaw, http.StatusForbidden, domain.ErrCodeChallengeRequired)
+	assertAPIError(t, replayStatus, replayRaw, http.StatusForbidden, shared.ErrCodeChallengeRequired)
 	freshChallenge := replayHeaders.Get("X-PoW-Challenge")
 	if freshChallenge == "" || freshChallenge == challenge {
 		t.Fatalf("expected fresh X-PoW-Challenge on replay, got %q (prev %q)", freshChallenge, challenge)

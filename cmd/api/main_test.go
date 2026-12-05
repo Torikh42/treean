@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/torikh42/treean/internal/config"
+	"github.com/torikh42/treean/internal/platform/config"
 )
 
 func doTestRequest(t *testing.T, h http.Handler, method, path string) *httptest.ResponseRecorder {
@@ -76,10 +76,9 @@ func TestBuildHandler_WiresRoutesHealth503(t *testing.T) {
 	t.Parallel()
 
 	cfg := config.Config{
-		JWTSecret:           "test-jwt-secret",
-		WebhookSecret:       "test-webhook-secret",
-		AllowDemoHeaderAuth: true,
-		CORSAllowedOrigins:  []string{"https://custom-ui.example.com"},
+		JWTSecret:          "test-jwt-secret",
+		WebhookSecret:      "test-webhook-secret",
+		CORSAllowedOrigins: []string{"https://custom-ui.example.com"},
 	}
 
 	h := buildHandler(nil, cfg, nil)
@@ -114,16 +113,28 @@ func TestBuildHandler_WiresRoutesHealth503(t *testing.T) {
 	if err := json.Unmarshal(openAPIRec.Body.Bytes(), &spec); err != nil {
 		t.Fatalf("invalid openapi.json payload: %v", err)
 	}
-	if _, ok := spec["paths"]; !ok {
-		t.Fatal("openapi.json missing paths field")
+	paths, ok := spec["paths"].(map[string]any)
+	if !ok {
+		t.Fatal("openapi.json missing paths object")
+	}
+	if _, hasDemo := paths["/api/v1/demo/flash-sale"]; hasDemo {
+		t.Fatal("openapi.json unexpectedly still exposes /api/v1/demo/flash-sale")
+	}
+	for _, wantPath := range []string{
+		"/api/v1/auth/login",
+		"/api/v1/events",
+		"/api/v1/orders",
+		"/api/v1/webhooks/payment",
+		"/api/v1/orders/{id}/pay",
+	} {
+		if _, exists := paths[wantPath]; !exists {
+			t.Fatalf("openapi.json missing expected path %q", wantPath)
+		}
 	}
 
 	demoRec := doTestRequest(t, h, http.MethodGet, "/demo")
-	if demoRec.Code != http.StatusOK {
-		t.Fatalf("GET /demo status = %d, want %d", demoRec.Code, http.StatusOK)
-	}
-	if ct := demoRec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
-		t.Fatalf("GET /demo Content-Type = %q, want text/html", ct)
+	if demoRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /demo status = %d, want %d", demoRec.Code, http.StatusNotFound)
 	}
 }
 

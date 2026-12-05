@@ -88,31 +88,6 @@ export type Event = {
     venue: string;
 };
 
-export type FlashSaleBody = {
-    /**
-     * A URL to the JSON Schema for this object.
-     */
-    readonly $schema?: string;
-    quota?: number;
-    requests?: number;
-};
-
-export type FlashSaleReport = {
-    /**
-     * A URL to the JSON Schema for this object.
-     */
-    readonly $schema?: string;
-    concurrent_requests: number;
-    duration_ms: number;
-    event_id: string;
-    rejected_other: number;
-    rejected_quota_empty: number;
-    remaining_quota_after: number;
-    succeeded_bookings: number;
-    ticket_type_id: string;
-    zero_oversell: boolean;
-};
-
 export type LoginBody = {
     /**
      * A URL to the JSON Schema for this object.
@@ -167,6 +142,16 @@ export type OrderItemBody = {
     ticket_type_id: string;
 };
 
+export type OrderItemSummary = {
+    id: string;
+    order_id: string;
+    quantity: number;
+    subtotal_idr: number;
+    ticket_type_id: string;
+    ticket_type_name?: string;
+    unit_price_idr: number;
+};
+
 export type OrderLog = {
     actor_id?: string;
     actor_type: string;
@@ -176,6 +161,49 @@ export type OrderLog = {
     note: string;
     order_id: string;
     to_status: string;
+};
+
+export type OrderLogSummary = {
+    actor_id?: string;
+    actor_type: string;
+    created_at: string;
+    from_status?: string;
+    id: string;
+    note: string;
+    order_id: string;
+    to_status: string;
+};
+
+export type OrderSummary = {
+    buyer_id: string;
+    cancelled_at?: string;
+    cancelled_reason?: string;
+    created_at: string;
+    event_id: string;
+    expired_at?: string;
+    expires_at: string;
+    id: string;
+    idempotency_key?: string;
+    invoice_number: string;
+    items?: Array<OrderItemSummary> | null;
+    logs?: Array<OrderLogSummary> | null;
+    paid_at?: string;
+    status: string;
+    tickets?: Array<OrderTicketSummary> | null;
+    total_amount_idr: number;
+    total_tickets: number;
+};
+
+export type OrderTicketSummary = {
+    event_id: string;
+    id: string;
+    issued_at: string;
+    order_id: string;
+    order_item_id: string;
+    owner_id: string;
+    seat_sequence: number;
+    ticket_code: string;
+    ticket_type_id: string;
 };
 
 export type PaymentWebhookBody = {
@@ -279,7 +307,7 @@ export type WebhookResult = {
      */
     readonly $schema?: string;
     idempotent_replay: boolean;
-    order?: Order;
+    order?: OrderSummary;
     outcome: string;
 };
 
@@ -324,23 +352,6 @@ export type EventWritable = {
     ticket_types: Array<TicketType> | null;
     title: string;
     venue: string;
-};
-
-export type FlashSaleBodyWritable = {
-    quota?: number;
-    requests?: number;
-};
-
-export type FlashSaleReportWritable = {
-    concurrent_requests: number;
-    duration_ms: number;
-    event_id: string;
-    rejected_other: number;
-    rejected_quota_empty: number;
-    remaining_quota_after: number;
-    succeeded_bookings: number;
-    ticket_type_id: string;
-    zero_oversell: boolean;
 };
 
 export type LoginBodyWritable = {
@@ -423,7 +434,7 @@ export type UserWritable = {
 
 export type WebhookResultWritable = {
     idempotent_replay: boolean;
-    order?: OrderWritable;
+    order?: OrderSummary;
     outcome: string;
 };
 
@@ -501,31 +512,6 @@ export type RegisterUserResponses = {
 };
 
 export type RegisterUserResponse = RegisterUserResponses[keyof RegisterUserResponses];
-
-export type DemoFlashSaleData = {
-    body?: FlashSaleBodyWritable;
-    path?: never;
-    query?: never;
-    url: '/api/v1/demo/flash-sale';
-};
-
-export type DemoFlashSaleErrors = {
-    /**
-     * Error
-     */
-    default: ApiError;
-};
-
-export type DemoFlashSaleError = DemoFlashSaleErrors[keyof DemoFlashSaleErrors];
-
-export type DemoFlashSaleResponses = {
-    /**
-     * OK
-     */
-    200: FlashSaleReport;
-};
-
-export type DemoFlashSaleResponse = DemoFlashSaleResponses[keyof DemoFlashSaleResponses];
 
 export type ListEventsData = {
     body?: never;

@@ -10,11 +10,11 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as FlashSaleRouteImport } from './routes/flash-sale'
 import { Route as ForbiddenRouteImport } from './routes/forbidden'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as OrganizerRouteImport } from './routes/organizer'
 import { Route as RegisterRouteImport } from './routes/register'
+import { Route as WebhookLabRouteImport } from './routes/webhook-lab'
 import { Route as EventsEventIdRouteImport } from './routes/events.$eventId'
 import { Route as OrdersIndexRouteImport } from './routes/orders.index'
 import { Route as OrdersOrderIdRouteImport } from './routes/orders.$orderId'
@@ -22,11 +22,6 @@ import { Route as OrdersOrderIdRouteImport } from './routes/orders.$orderId'
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const FlashSaleRoute = FlashSaleRouteImport.update({
-  id: '/flash-sale',
-  path: '/flash-sale',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ForbiddenRoute = ForbiddenRouteImport.update({
@@ -49,6 +44,11 @@ const RegisterRoute = RegisterRouteImport.update({
   path: '/register',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WebhookLabRoute = WebhookLabRouteImport.update({
+  id: '/webhook-lab',
+  path: '/webhook-lab',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const EventsEventIdRoute = EventsEventIdRouteImport.update({
   id: '/events/$eventId',
   path: '/events/$eventId',
@@ -67,22 +67,22 @@ const OrdersOrderIdRoute = OrdersOrderIdRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/flash-sale': typeof FlashSaleRoute
   '/forbidden': typeof ForbiddenRoute
   '/login': typeof LoginRoute
   '/organizer': typeof OrganizerRoute
   '/register': typeof RegisterRoute
+  '/webhook-lab': typeof WebhookLabRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/orders/$orderId': typeof OrdersOrderIdRoute
   '/orders/': typeof OrdersIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/flash-sale': typeof FlashSaleRoute
   '/forbidden': typeof ForbiddenRoute
   '/login': typeof LoginRoute
   '/organizer': typeof OrganizerRoute
   '/register': typeof RegisterRoute
+  '/webhook-lab': typeof WebhookLabRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/orders/$orderId': typeof OrdersOrderIdRoute
   '/orders': typeof OrdersIndexRoute
@@ -90,11 +90,11 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/flash-sale': typeof FlashSaleRoute
   '/forbidden': typeof ForbiddenRoute
   '/login': typeof LoginRoute
   '/organizer': typeof OrganizerRoute
   '/register': typeof RegisterRoute
+  '/webhook-lab': typeof WebhookLabRoute
   '/events/$eventId': typeof EventsEventIdRoute
   '/orders/$orderId': typeof OrdersOrderIdRoute
   '/orders/': typeof OrdersIndexRoute
@@ -103,33 +103,33 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
-    | '/flash-sale'
     | '/forbidden'
     | '/login'
     | '/organizer'
     | '/register'
+    | '/webhook-lab'
     | '/events/$eventId'
     | '/orders/$orderId'
     | '/orders/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
-    | '/flash-sale'
     | '/forbidden'
     | '/login'
     | '/organizer'
     | '/register'
+    | '/webhook-lab'
     | '/events/$eventId'
     | '/orders/$orderId'
     | '/orders'
   id:
     | '__root__'
     | '/'
-    | '/flash-sale'
     | '/forbidden'
     | '/login'
     | '/organizer'
     | '/register'
+    | '/webhook-lab'
     | '/events/$eventId'
     | '/orders/$orderId'
     | '/orders/'
@@ -137,11 +137,11 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  FlashSaleRoute: typeof FlashSaleRoute
   ForbiddenRoute: typeof ForbiddenRoute
   LoginRoute: typeof LoginRoute
   OrganizerRoute: typeof OrganizerRoute
   RegisterRoute: typeof RegisterRoute
+  WebhookLabRoute: typeof WebhookLabRoute
   EventsEventIdRoute: typeof EventsEventIdRoute
   OrdersOrderIdRoute: typeof OrdersOrderIdRoute
   OrdersIndexRoute: typeof OrdersIndexRoute
@@ -154,13 +154,6 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/flash-sale': {
-      id: '/flash-sale'
-      path: '/flash-sale'
-      fullPath: '/flash-sale'
-      preLoaderRoute: typeof FlashSaleRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/forbidden': {
@@ -191,6 +184,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof RegisterRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/webhook-lab': {
+      id: '/webhook-lab'
+      path: '/webhook-lab'
+      fullPath: '/webhook-lab'
+      preLoaderRoute: typeof WebhookLabRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/events/$eventId': {
       id: '/events/$eventId'
       path: '/events/$eventId'
@@ -217,11 +217,11 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  FlashSaleRoute: FlashSaleRoute,
   ForbiddenRoute: ForbiddenRoute,
   LoginRoute: LoginRoute,
   OrganizerRoute: OrganizerRoute,
   RegisterRoute: RegisterRoute,
+  WebhookLabRoute: WebhookLabRoute,
   EventsEventIdRoute: EventsEventIdRoute,
   OrdersOrderIdRoute: OrdersOrderIdRoute,
   OrdersIndexRoute: OrdersIndexRoute,

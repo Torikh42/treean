@@ -149,7 +149,7 @@ export function OrderDetailCard({
               {isCancelling ? "Cancelling..." : "Cancel Order & Restore Quota"}
             </BrutalButton>
             <Link
-              to="/flash-sale"
+              to="/webhook-lab"
               search={{ orderId: order.id, grossAmount: order.total_amount_idr }}
               className="inline-flex min-h-[44px] items-center border-2 border-ink bg-surface px-4 py-2 text-sm font-bold brutal-press"
             >

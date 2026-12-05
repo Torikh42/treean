@@ -17,15 +17,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/torikh42/treean/internal/config"
-	"github.com/torikh42/treean/internal/handler"
-	"github.com/torikh42/treean/internal/middleware"
-	"github.com/torikh42/treean/internal/redisstore"
-	"github.com/torikh42/treean/internal/repository"
-	"github.com/torikh42/treean/internal/routes"
-	"github.com/torikh42/treean/internal/security"
-	"github.com/torikh42/treean/internal/service"
-	"github.com/torikh42/treean/internal/worker"
+	"github.com/torikh42/treean/internal/modules/auth"
+	"github.com/torikh42/treean/internal/modules/events"
+	"github.com/torikh42/treean/internal/modules/orders"
+	"github.com/torikh42/treean/internal/modules/payments"
+	"github.com/torikh42/treean/internal/platform/config"
+	"github.com/torikh42/treean/internal/platform/middleware"
+	"github.com/torikh42/treean/internal/platform/postgres"
+	platformredis "github.com/torikh42/treean/internal/platform/redis"
+	"github.com/torikh42/treean/internal/platform/security"
+	"github.com/torikh42/treean/internal/platform/server"
 )
 
 const (
@@ -77,18 +78,18 @@ func run(logger *slog.Logger) error {
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	pool, err := repository.NewPool(rootCtx, cfg)
+	pool, err := postgres.NewPool(rootCtx, cfg)
 	if err != nil {
 		return fmt.Errorf("connecting database: %w", err)
 	}
 	defer pool.Close()
 
-	if err := repository.ApplyMigrations(rootCtx, pool); err != nil {
+	if err := postgres.ApplyMigrations(rootCtx, pool); err != nil {
 		return fmt.Errorf("applying migrations: %w", err)
 	}
 	logger.Info("database migrations and demo seed applied")
 
-	redisClient, err := redisstore.NewClient(cfg.RedisURL, cfg.RedisTimeout, logger)
+	redisClient, err := platformredis.NewClient(cfg.RedisURL, cfg.RedisTimeout, logger)
 	if err != nil {
 		return fmt.Errorf("initializing redis client: %w", err)
 	}
@@ -98,18 +99,12 @@ func run(logger *slog.Logger) error {
 		}
 	}()
 
-	h := buildHandlerWithRedis(logger, cfg, pool, redisClient)
+	h, sweeper := buildApp(logger, cfg, pool, redisClient)
 	srv := buildServer(cfg, h)
 
 	ln, err := (&net.ListenConfig{}).Listen(rootCtx, "tcp", srv.Addr)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", srv.Addr, err)
-	}
-
-	orderRepo := repository.NewOrderRepo(pool)
-	sweeper := worker.NewExpirySweeper(orderRepo, logger, cfg.ExpirySweepInterval, defaultExpirySweepBatchSize)
-	if redisClient != nil {
-		sweeper.WithCache(redisClient)
 	}
 
 	workerCtx, cancelWorkers := context.WithCancel(rootCtx)
@@ -133,32 +128,37 @@ func run(logger *slog.Logger) error {
 	return nil
 }
 
-// buildHandler wires repositories, services, and the Huma/Chi router without touching a live pool at construction time.
+// buildHandler wires domain modules and the Huma/Chi router without touching a live pool at construction time.
 func buildHandler(logger *slog.Logger, cfg config.Config, pool *pgxpool.Pool) http.Handler {
-	return buildHandlerWithRedis(logger, cfg, pool, nil)
+	h, _ := buildApp(logger, cfg, pool, nil)
+	return h
 }
 
-func buildHandlerWithRedis(logger *slog.Logger, cfg config.Config, pool *pgxpool.Pool, redisClient *redisstore.Client) http.Handler {
-	userRepo := repository.NewUserRepo(pool)
-	eventRepo := repository.NewEventRepo(pool)
-	orderRepo := repository.NewOrderRepo(pool)
-	webhookRepo := repository.NewWebhookRepo(pool)
+func buildApp(logger *slog.Logger, cfg config.Config, pool *pgxpool.Pool, redisClient *platformredis.Client) (http.Handler, *orders.ExpirySweeper) {
+	log := safeLogger(logger)
 
-	authSvc := service.NewAuthService(userRepo, cfg.JWTSecret)
-	eventSvc := service.NewEventService(eventRepo, orderRepo)
-	orderSvc := service.NewOrderService(orderRepo, eventRepo)
-	paymentSvc := service.NewPaymentService(orderRepo, webhookRepo, eventRepo, cfg.WebhookSecret)
-	if redisClient != nil {
-		if cfg.RateLimitEnabled {
-			authSvc.WithLoginRateLimiter(redisClient, cfg.RateLimitLoginMax)
-		}
-		eventSvc.WithCache(redisClient, cfg.EventCacheTTL)
-		orderSvc.WithCache(redisClient)
-		paymentSvc.WithCache(redisClient)
+	var authLimiter auth.RateLimiter
+	if redisClient != nil && cfg.RateLimitEnabled {
+		authLimiter = redisClient
 	}
-	demoSvc := service.NewDemoService(userRepo, eventRepo, orderSvc)
+	authMod := auth.NewModule(pool, auth.Config{
+		JWTSecret:    cfg.JWTSecret,
+		LoginAcctMax: cfg.RateLimitLoginMax,
+	}, authLimiter, log)
 
-	var db handler.DBPinger
+	eventsMod := events.NewModule(pool, redisClient, cfg.EventCacheTTL, log)
+	ordersMod := orders.NewModule(pool, eventsMod.LookupClient(), eventsMod.CacheInvalidator(), log)
+	eventsMod.SetExpiryClient(ordersMod.ExpiryClient())
+	paymentsMod := payments.NewModule(
+		pool,
+		ordersMod.PaymentClient(),
+		eventsMod.LookupClient(),
+		eventsMod.CacheInvalidator(),
+		cfg.WebhookSecret,
+		log,
+	)
+
+	var db postgres.DBPinger
 	if pool != nil {
 		db = pool
 	}
@@ -166,7 +166,6 @@ func buildHandlerWithRedis(logger *slog.Logger, cfg config.Config, pool *pgxpool
 	var limiter middleware.RateLimiter
 	var nonceStore middleware.NonceConsumer
 	var powGuard middleware.ChallengeGuard
-	log := safeLogger(logger)
 	if redisClient != nil && cfg.RateLimitEnabled {
 		limiter = redisClient
 		nonceStore = redisClient
@@ -182,32 +181,33 @@ func buildHandlerWithRedis(logger *slog.Logger, cfg config.Config, pool *pgxpool
 		}
 	}
 
-	return routes.NewRouter(routes.RouterDeps{
+	h := server.NewRouter(server.RouterDeps{
 		Logger:        log,
-		Authenticator: authSvc,
-		System:        handler.NewSystemHandler(db, log),
-		Auth:          handler.NewAuthHandler(authSvc, log),
-		Events:        handler.NewEventHandler(eventSvc, log),
-		Orders:        handler.NewOrderHandler(orderSvc, log),
-		Webhooks:      handler.NewWebhookHandler(paymentSvc, log),
-		Demo:          handler.NewDemoHandler(demoSvc, log),
-		RateLimiter:   limiter,
-		RateLimitPolicy: middleware.RateLimitPolicy{
-			Enabled:          cfg.RateLimitEnabled && redisClient != nil,
-			RegisterMax:      cfg.RateLimitRegisterMax,
-			RegisterHardMax:  cfg.RateLimitRegisterHardMax,
-			LoginIPMax:       cfg.RateLimitLoginIPMax,
-			LoginIPHardMax:   cfg.RateLimitLoginIPHardMax,
-			OrderUserMax:     cfg.RateLimitOrderUserMax,
-			OrderIPMax:       cfg.RateLimitOrderIPMax,
-			DemoFlashSaleMax: cfg.RateLimitDemoFlashSaleMax,
-			Challenge:        powGuard,
-			NonceStore:       nonceStore,
-			PoWTTL:           defaultPoWChallengeTTL,
+		Authenticator: authMod.Authenticator(),
+		System:        server.NewSystemHandler(db, log),
+		Modules: []server.RouteRegistrar{
+			authMod,
+			eventsMod,
+			ordersMod,
+			paymentsMod,
 		},
-		AllowDemoHeaderAuth: cfg.AllowDemoHeaderAuth,
-		CORSAllowedOrigins:  cfg.CORSAllowedOrigins,
+		RateLimiter: limiter,
+		RateLimitPolicy: middleware.RateLimitPolicy{
+			Enabled:         cfg.RateLimitEnabled && redisClient != nil,
+			RegisterMax:     cfg.RateLimitRegisterMax,
+			RegisterHardMax: cfg.RateLimitRegisterHardMax,
+			LoginIPMax:      cfg.RateLimitLoginIPMax,
+			LoginIPHardMax:  cfg.RateLimitLoginIPHardMax,
+			OrderUserMax:    cfg.RateLimitOrderUserMax,
+			OrderIPMax:      cfg.RateLimitOrderIPMax,
+			Challenge:       powGuard,
+			NonceStore:      nonceStore,
+			PoWTTL:          defaultPoWChallengeTTL,
+		},
+		CORSAllowedOrigins: cfg.CORSAllowedOrigins,
 	})
+
+	return h, ordersMod.NewExpirySweeper(cfg.ExpirySweepInterval, defaultExpirySweepBatchSize)
 }
 
 // buildServer constructs an http.Server with explicit header, read, write, and idle timeouts.

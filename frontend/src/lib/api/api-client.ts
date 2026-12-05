@@ -19,9 +19,6 @@ export function configureApiClient(): void {
     const state = useAuthStore.getState();
     const headers = new Headers(request.headers);
 
-    headers.delete("X-User-ID");
-    headers.delete("X-User-Role");
-
     if (state.accessToken) {
       headers.set("Authorization", `Bearer ${state.accessToken}`);
     } else {

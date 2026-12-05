@@ -82,13 +82,12 @@ jobs:
           go-version: '1.26'
           cache: true
 
-      - name: Run Integration & 200-Concurrency Tests with Race Detector
+      - name: Run Integration & Concurrency Tests with Race Detector
         env:
           DATABASE_URL: postgres://ticketing:ticketing_secret@localhost:5432/event_ticketing_test?sslmode=disable
           REDIS_URL: redis://localhost:6379/0
           JWT_SECRET: ci-jwt-secret
           WEBHOOK_SECRET: ci-webhook-secret
-          ALLOW_DEMO_HEADER_AUTH: "true"
         run: go test -race -tags=integration ./tests/...
 
       - name: Validate Nginx Gateway Config Syntax

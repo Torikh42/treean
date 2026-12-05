@@ -54,12 +54,6 @@ export function EventCatalogList({
             <ArrowsClockwise size={16} weight="bold" />
             {isFetching ? "Refreshing..." : "Refresh Quotas"}
           </BrutalButton>
-          <Link
-            to="/flash-sale"
-            className="inline-flex min-h-[44px] items-center border-2 border-ink bg-signal px-4 py-2 text-sm font-bold text-ink brutal-press"
-          >
-            Run 200x Flash Sale Test
-          </Link>
         </div>
       </div>
 

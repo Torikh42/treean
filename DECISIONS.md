@@ -19,14 +19,15 @@ Dokumen ini menjelaskan keputusan desain utama di proyek **Treean (`github.com/T
 | ID | Topik | Pilihan Utama | Pilihan yang Tidak Dipakai |
 | :--- | :--- | :--- | :--- |
 | `ADR-001` | Bahasa & Stack Backend | Go 1.26 (`go1.26.2`) + `chi/v5` + `Huma v2` + `pgx/v5` | Framework Node/Bun, atau ORM berat (GORM/ent) |
-| `ADR-002` | Struktur Kode | Arsitektur Berlapis (`domain`, `handler`, `service`, `repository`, dll.) | MVC tradisional, atau Microservices terpisah |
+| `ADR-002` | Struktur Kode | *Superseded by ADR-010* (sebelumnya: Arsitektur Berlapis) | MVC tradisional, atau Microservices terpisah |
 | `ADR-003` | Anti-Oversell & Anti-Deadlock | Kunci baris `ticket_types` terurut `ASC` (`FOR UPDATE`) + `CHECK` constraint | Optimistic Locking (`version` retry loop) |
 | `ADR-004` | Batas Maks 4 Tiket/Pembeli/Acara | `pg_advisory_xact_lock(hashtext(event), hashtext(buyer))` | `SELECT SUM()` polos, atau level isolasi `SERIALIZABLE` |
 | `ADR-005` | Auto-Expire 15 Menit | Gabungan Ticker `5s` (`FOR UPDATE SKIP LOCKED`) + Partial-Index Lazy Check | Ticker saja, atau antrean delay di Redis |
 | `ADR-006` | Webhook & Pembayaran Telat | Audit log di luar rollback + prinsip **Quota Safety First** | Pola "PAID Always Wins", atau cache idempotency di RAM |
 | `ADR-007` | Nomor Invoice & Kode Tiket | PostgreSQL `SEQUENCE` (`invoice_seq`) + acak aman `crypto/rand` | Query `SELECT MAX(...) FOR UPDATE` pada tabel `orders` |
-| `ADR-008` | Autentikasi Demo & Load Test | Hybrid JWT Bearer + Demo Header opsional (`ALLOW_DEMO_HEADER_AUTH`) | Wajib token JWT `bcrypt` untuk simulasi 200 pembeli |
+| `ADR-008` | Autentikasi Demo & Load Test | *Retired in ADR-010* (demo 200-concurrent & `ALLOW_DEMO_HEADER_AUTH` dihapus) | Wajib token JWT `bcrypt` untuk simulasi 200 pembeli |
 | `ADR-009` | Nginx Edge, CG-NAT PoW, Redis Fail-Open & Checkout Idempotency | Nginx (`250 r/s, burst 1000`), order limit per `user_id` (`OrderIPMax=0`), login email-hash + adaptive PoW (`altcha`-style), Redis *fail-open*, dan DB `Idempotency-Key` | Ekspos semua port ke host, limit IP ketat pada order, CAPTCHA eksternal berbayar |
+| `ADR-010` | Modular Monolith (HTTP-Microservice Ready) | Vertical modules (`auth`, `events`, `orders`, `payments`) + `contracts/` JSON-ready HTTP seam + `platform/` + `shared/` | Horizontal layers (`ADR-002`) atau gRPC microservices sejak awal |
 
 ---
 
@@ -70,7 +71,7 @@ Dokumen ini menjelaskan keputusan desain utama di proyek **Treean (`github.com/T
 ## ADR-004: Kunci Sementara Per `(event_id, buyer_id)` untuk Batas 4 Tiket
 
 - **Masalah:** Aturan bisnis membatasi 1 pembeli maksimal memegang `4` tiket per acara (gabungan order `WAITING_PAYMENT` dan `PAID`). Jika seorang pembeli mengirim 2 request bersamaan masing-masing `3` tiket, pengecekan biasa (`SELECT SUM(...)`) bisa sama-sama melihat total awal `0` lalu meloloskan total `6` tiket.
-- **Keputusan:** Di awal transaksi checkout, jalankan `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))` dengan parameter `(event_id, buyer_id)` (lihat [`internal/repository/order_repo.go`](internal/repository/order_repo.go)). Kunci ini otomatis dilepas oleh PostgreSQL begitu transaksi commit atau rollback.
+- **Keputusan:** Di awal transaksi checkout, jalankan `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))` dengan parameter `(event_id, buyer_id)` (lihat [`internal/modules/orders/repo_checkout.go`](internal/modules/orders/repo_checkout.go)). Kunci ini otomatis dilepas oleh PostgreSQL begitu transaksi commit atau rollback.
 - **Kenapa Tidak Level Isolasi `SERIALIZABLE`?**
   Dengan `SERIALIZABLE`, `200` pembeli berbeda yang memesan di acara yang sama bisa saling memicu error `40001 serialization failure` sehingga request pembeli yang sah ikut gagal kalau tidak retry.
 - **Kenapa & Pengorbanan:**
@@ -83,7 +84,7 @@ Dokumen ini menjelaskan keputusan desain utama di proyek **Treean (`github.com/T
 
 - **Masalah:** Pesanan yang tidak dibayar lewat dari `15 menit` harus otomatis berubah menjadi `EXPIRED`, mengembalikan kuota ke pool, dan endpoint `GET /api/v1/events` maupun `GET /api/v1/orders/{id}` harus menampilkan stok serta status terbaru saat itu juga.
 - **Keputusan:** Menggabungkan dua mekanisme dengan parameter waktu UTC eksplisit (`time.Now().UTC()`) yang dikirim dari layer aplikasi Go ke query PostgreSQL:
-  1. **Worker Periodik (`worker.ExpirySweeper`, tiap `5 detik`):** Mengambil batch `50` order kadaluarsa dengan `ORDER BY id ASC FOR UPDATE SKIP LOCKED LIMIT 50` (dan mengulang hingga maksimal `10` batch atau `500` order dalam satu siklus bila terjadi lonjakan), mengembalikan `remaining_quota`, mengubah status menjadi `EXPIRED`, mencatat audit ke `order_logs`, dan menghapus cache Redis event yang terdampak.
+  1. **Worker Periodik (`orders.ExpirySweeper`, tiap `5 detik`):** Mengambil batch `50` order kadaluarsa dengan `ORDER BY id ASC FOR UPDATE SKIP LOCKED LIMIT 50` (dan mengulang hingga maksimal `10` batch atau `500` order dalam satu siklus bila terjadi lonjakan), mengembalikan `remaining_quota`, mengubah status menjadi `EXPIRED`, mencatat audit ke `order_logs`, dan menghapus cache Redis event yang terdampak.
   2. **Lazy Check dengan Partial Index:** Tabel `orders` punya partial index `idx_orders_active_expiry` dan `idx_orders_global_expiry` (`WHERE status = 'WAITING_PAYMENT'`). Sebelum membaca stok acara, melihat detail order, mengedit kuota event, atau membuat order baru, sistem memeriksa apakah ada order lewat waktu (`expires_at < $nowUTC`) dan langsung melepaskannya saat itu juga. Selain itu, perhitungan jatah 4 tiket per pembeli hanya menghitung order `WAITING_PAYMENT` yang belum lewat waktu (`expires_at >= $nowUTC`).
 - **Posisi PostgreSQL vs Redis:** Penjadwalan expiry `15 menit` sengaja tetap dipegang penuh oleh PostgreSQL (bukan antrean delay di Redis) agar tidak pernah terjadi selisih data antara state timer Redis dan stok database. Redis yang ditambahkan di `ADR-009` murni berperan sebagai layer pembantu (*rate limiter* dan cache `3 detik`), dan setiap proses *expiry* (baik worker maupun *lazy check*) otomatis menghapus cache tersebut.
 - **Pengorbanan & Jam Aplikasi vs `NOW()` Database:**
@@ -107,20 +108,18 @@ Dokumen ini menjelaskan keputusan desain utama di proyek **Treean (`github.com/T
 ## ADR-007: Nomor Invoice Pakai `SEQUENCE` & Kode Tiket Pakai `crypto/rand`
 
 - **Masalah:** Jika nomor urut invoice dibuat dengan mengunci baris terakhir (`SELECT ... ORDER BY id DESC FOR UPDATE`), seluruh `200` pembeli paralel terpaksa saling antre hanya untuk menghitung nomor urut invoice meskipun memesan event yang berbeda.
-- **Keputusan:** Memakai PostgreSQL sequence (`SELECT nextval('invoice_seq')`) untuk format `INV-YYYY-000001`, dan `crypto/rand` untuk membuat kode tiket unik `TKT-YYMMDD-XXXXXXXXXX` (`5` byte acak = `10` karakter hex huruf besar, dicek di [`internal/repository/order_repo.go`](internal/repository/order_repo.go)).
+- **Keputusan:** Memakai PostgreSQL sequence (`SELECT nextval('invoice_seq')`) untuk format `INV-YYYY-000001`, dan `crypto/rand` untuk membuat kode tiket unik `TKT-YYMMDD-XXXXXXXXXX` (`5` byte acak = `10` karakter hex huruf besar, dicek di [`internal/modules/orders/repo_payment.go`](internal/modules/orders/repo_payment.go)).
 - **Kenapa & Pengorbanan:**
   - `nextval('invoice_seq')` berjalan bebas tanpa menahan kunci tabel antar pembeli, sedangkan `crypto/rand` mencegah orang menebak kode tiket milik pembeli lain secara berurutan.
   - **Pengorbanan:** Jika ada transaksi checkout yang gagal/rollback setelah mengambil `nextval`, nomor invoice bisa melompat satu angka (misalnya `000010` lalu `000012`). Hal ini wajar dan tetap menjamin setiap invoice unik.
 
 ---
 
-## ADR-008: Auth Hybrid (JWT Bearer + Demo Header Opsional)
+## ADR-008: Auth Hybrid (JWT Bearer + Demo Header Opsional) *(Retired in ADR-010 -> Bearer JWT Only)*
 
 - **Masalah:** Aplikasi web membutuhkan autentikasi standar dan pembagian peran (`ORGANIZER` vs `BUYER`), namun di sisi lain pengujian `200` pembeli paralel harus bisa berjalan cepat tanpa perlu mendaftarkan `200` akun dengan hash `bcrypt` terlebih dahulu.
-- **Keputusan:** Endpoint `/api/v1/auth/register` dan `/api/v1/auth/login` mengeluarkan token JWT HS256 standar, ditambah mekanisme header demo `X-User-ID` dan `X-User-Role` yang hanya aktif jika `ALLOW_DEMO_HEADER_AUTH=true` (lihat [`internal/middleware/auth.go`](internal/middleware/auth.go)).
-- **Kenapa & Pengorbanan:**
-  - Nilai default di kode (`config.Load()`) dan `.env.example` adalah `ALLOW_DEMO_HEADER_AUTH=false` agar aman untuk production, sedangkan di `docker-compose.yml` diaktifkan (`true`) agar demo lokal dan load test cepat.
-  - Web console tetap login memakai Bearer JWT murni, sedangkan halaman `/flash-sale` memanggil simulator Go di sisi backend.
+- **Keputusan:** Endpoint `/api/v1/auth/register` dan `/api/v1/auth/login` mengeluarkan token JWT HS256 standar, ditambah mekanisme header demo `X-User-ID` dan `X-User-Role` yang hanya aktif jika `ALLOW_DEMO_HEADER_AUTH=true` (sebelumnya di `internal/middleware/auth.go`).
+- **Catatan Pembaruan (`ADR-010`):** Setelah demo finpro selesai, dukungan `ALLOW_DEMO_HEADER_AUTH`, `X-User-ID`/`X-User-Role`, endpoint `POST /api/v1/demo/flash-sale`, dan route `/flash-sale` dihapus; autentikasi produksi kini sepenuhnya lewat Bearer JWT di [`internal/platform/middleware/auth.go`](internal/platform/middleware/auth.go) dan halaman lab diarahkan ke `/webhook-lab`.
 
 ---
 
@@ -132,7 +131,7 @@ Dokumen ini menjelaskan keputusan desain utama di proyek **Treean (`github.com/T
   3. Saat flash sale, banyak request `GET /api/v1/events` berulang kali menekan PostgreSQL, dan klik dua kali saat koneksi lambat bisa membuat dua pesanan kembar.
 - **Keputusan:**
   1. **Single Entry Point Nginx (`:5173`):** Hanya container `frontend` (Nginx) yang membuka port host `5173`. `api` (`8080`), `postgres` (`5432`), dan `redis` (`6379`) terisolasi di jaringan internal `app-network` (`docker-compose.db-debug.yml` disediakan khusus untuk debugging lokal). Nginx memfilter banjir kasar dengan `limit_req_zone ... rate=250r/s` dan `burst=1000 nodelay` (cukup lega untuk CG-NAT dan simulasi `200` pembeli paralel), mengaktifkan gzip dan security headers, menimpa `X-Forwarded-For` dengan `$remote_addr`, serta menyediakan template komentar `set_real_ip_from` (`ngx_http_realip_module`) untuk deployment di belakang CDN/LB tepercaya.
-  2. **Redis *Fail-Open* (Rate Limit CG-NAT + Guard Pra-`bcrypt` + Cache `3 Detik`):** Package `internal/redisstore` menerapkan batas waktu ketat `REDIS_TIMEOUT=500ms`. Jika Redis mati atau lambat, sistem otomatis **fail-open** (tetap melayani pembeli lewat PostgreSQL):
+  2. **Redis *Fail-Open* (Rate Limit CG-NAT + Guard Pra-`bcrypt` + Cache `3 Detik`):** Package `internal/platform/redis` (dan `internal/modules/events/cache.go`) menerapkan batas waktu ketat `REDIS_TIMEOUT=500ms`. Jika Redis mati atau lambat, sistem otomatis **fail-open** (tetap melayani pembeli lewat PostgreSQL):
      - **Checkout & Cancel Berbasis `user_id` (`RATE_LIMIT_ORDER_IP_MAX=0`):** Rate limit order (`POST /api/v1/orders` dan `/cancel`) dijalankan setelah auth middleware dan dikunci per `actor.ID` (`20/menit`). Default `RATE_LIMIT_ORDER_IP_MAX=0` menonaktifkan batas IP pada mutasi order terautentikasi agar pembeli di jaringan CG-NAT yang sama tidak saling memblokir (tetap dapat diisi angka positif bila butuh plafon darurat).
      - **Login Account Guard Pra-`bcrypt` (Terinspirasi `migadu/alps`):** Sebelum query DB dan `bcrypt.CompareHashAndPassword`, `AuthService.Login` menghitung hash pendek email ternormalisasi (`SHA-256(lowercase(email))[:8]`) untuk menegakkan batas total percobaan di Redis per email (`RATE_LIMIT_LOGIN_MAX=10/menit`), serta *failed-attempt lockout* (`5` kali gagal dalam `15 menit`, otomatis di-`Reset` saat login berhasil) yang dikunci per kombinasi `(IP, emailHash)` agar penyerang dari satu IP tidak bisa mengunci akun secara global sekaligus tetap mengisolasi pengguna lain di IP CG-NAT yang sama. Untuk email tidak terdaftar atau akun demo tanpa hash password, perbandingan `bcrypt` dummy berbiaya sama tetap dijalankan guna mencegah *timing oracle*.
      - **Soft vs Hard CG-NAT Threshold + Self-Hosted SHA-256 PoW (Terinspirasi `altcha`):** Untuk endpoint publik `/api/v1/auth/register` dan `/api/v1/auth/login`, traffic di bawah batas lunak (`5/15m` register, `60/1m` login IP) lolos tanpa hambatan. Ketika batas lunak terlewati hingga batas keras (`100/15m` register, `600/1m` login IP), middleware mengembalikan `403 CHALLENGE_REQUIRED` dengan header `X-PoW-Challenge` bertanda tangan HMAC-SHA-256 (`v1.<expires>.<difficulty>.<salt>.<mac>`, default `POW_DIFFICULTY=16`, timestamp UTC). Frontend (`frontend/src/lib/pow.ts` & `useAuthForms.ts`) menyelesaikannya otomatis di browser via Web Crypto (`crypto.subtle.digest("SHA-256")`) lalu mengirim ulang sekali dengan `X-PoW-Solution`. Redis mencatat nonce sekali pakai (`pow:used:<sha256(mac)>` lewat `ConsumeOnce`, fail-open bila Redis gangguan) agar solusi tidak bisa di-replay. Melewati batas keras tetap ditolak `429 RATE_LIMITED`.
@@ -142,6 +141,26 @@ Dokumen ini menjelaskan keputusan desain utama di proyek **Treean (`github.com/T
   - Menambah container `redis:7-alpine`, tetapi kebenaran kuota dan idempotensi transaksi tetap ditopang penuh oleh PostgreSQL meski Redis dimatikan.
   - PoW di browser membutuhkan `crypto.subtle` (HTTPS atau `localhost`/`127.0.0.1`) dan sedikit jeda komputasi (~50-200ms pada difficulty `16`) hanya ketika satu IP CG-NAT melewati ambang lunak, jauh lebih privat dan mandiri dibanding bergantung pada layanan CAPTCHA pihak ketiga.
   - **Trade-off `Idempotency-Key`:** Saat ini deduplikasi dicek langsung dari pasangan `(buyer_id, idempotency_key)` tanpa menyimpan hash isi keranjang. Artinya jika key yang sama dikirim dua kali, server langsung me-replay order awal (`201 Created`). Ini aman dipakai karena frontend ([`frontend/src/hooks/useEventCheckout.ts`](frontend/src/hooks/useEventCheckout.ts)) selalu meng-generate UUID baru setiap sesi checkout dan me-reset key setiap kali jumlah tiket diubah. Jika kelak API dibuka ke partner B2B eksternal, pengecekan payload hash dapat ditambahkan dengan menambah kolom hash di migrasi baru.
+
+---
+
+## ADR-010: Modular Monolith Vertikal (`internal/modules/*`) yang Siap Diekstrak ke Microservice HTTP *(Accepted - Supersedes ADR-002)*
+
+- **Masalah:**
+  1. Arsitektur berlapis horizontal (`ADR-002`) menyebabkan file seperti `internal/repository/order_repo.go` menumpuk hingga `1.419` baris dan memaksa setiap perubahan fitur baru menyentuh `domain/`, `handler/`, `service/`, `repository/`, dan `routes/` sekaligus.
+  2. Proyek dipersiapkan sebagai monorepo jangka panjang agar modul domain (`auth`, `events`, `orders`, `payments`) bisa diekstrak menjadi microservice independen dengan komunikasi **HTTP JSON biasa** (`net/http`, tanpa gRPC), tetapi saat ini belum ada batas impor maupun kontrak DTO eksplisit antar-domain.
+  3. Endpoint demo finpro 200 concurrent user (`POST /api/v1/demo/flash-sale`, `/demo`) serta bypass auth header (`ALLOW_DEMO_HEADER_AUTH` di `ADR-008`) tidak lagi dibutuhkan setelah presentasi final project selesai.
+- **Keputusan:**
+  1. **Vertical Domain Modules (`internal/modules/{auth,events,orders,payments}`):** Mengadopsi pola modular monolith dari `dignition` dan `siera`. Setiap modul menjadi satu Go package terisolasi dengan file terpecah per concern (`module.go`, `model.go`, `handler.go`, `routes.go`, `service.go`, `repo*.go`, `adapter.go`).
+  2. **Minimal Shared Kernel (`internal/shared/`) & Platform (`internal/platform/`):** Hanya `Actor`, `Role`, `DomainError`, dan `ErrCode*` yang berada di `internal/shared/`. Infrastruktur teknis (`config`, `postgres`, `redis`, `security`, `middleware`, `server`) berada di `internal/platform/`.
+  3. **Kontrak Lintas Modul Siap HTTP (`internal/contracts/`):** Komunikasi antar-modul hanya boleh lewat interface dan DTO bertag JSON di `internal/contracts/` (in-process adapter saat monolith, siap ditukar ke `net/http` client saat ekstraksi service), ditegakkan oleh test AST otomatis (`internal/architecture_test.go`).
+  4. **Jaga Transaksi ACID Anti-Oversell (`ADR-003`) Selama Fase Monolith:** `modules/orders` tetap menjalankan kunci `ticket_types` (`ORDER BY id ASC FOR UPDATE`) + `pg_advisory_xact_lock` + `INSERT orders` dalam 1 transaksi PostgreSQL agar jaminan zero-oversell tidak regresi. Pemecahan menjadi HTTP quota reserve/release + Saga kompensasi ditunda hingga fase pemisahan database microservice.
+  5. **Pensiunkan Demo Finpro (`ADR-008` Partial Retirement):** Menghapus backend demo (`POST /api/v1/demo/flash-sale`, `/demo`, `ALLOW_DEMO_HEADER_AUTH`, `EnsureDemoUser`), merapikan frontend (`/flash-sale` -> `/webhook-lab`), dan mengganti benchmark 200-concurrent demo dengan integration test JWT cepat (`TestIntegration_ConcurrentCheckout_ZeroOversell`).
+- **Kenapa Tidak Memecah Jadi Microservice HTTP + Database Terpisah Hari Ini?**
+  Memecah database `events` dan `orders` langsung sekarang mengharuskan Distributed Saga / Outbox untuk menjaga `RemainingQuota` anti-oversell (`ADR-003`), menambah latensi HTTP antar-modul di dalam 1 host, serta memperumit deployment sebelum ada kebutuhan scaling terpisah. Modular monolith + `contracts/` + boundary test memberi struktur rapi sekarang sambil membuat swap ke `net/http` client di masa depan bersifat mekanis.
+- **Pengorbanan:**
+  - Selama fase monolith (Q3 Opsi A), `orders/repo_*.go` masih membaca/mengunci tabel `ticket_types` di PostgreSQL yang sama; saat ekstraksi `orders` menjadi database terpisah nanti, query langsung ke `ticket_types` harus diganti panggilan HTTP reserve/release ke service `events` + pola Saga/kompensasi.
+  - Kontrak antar-modul menambah satu lapis mapping kecil antara model internal modul dan DTO di `internal/contracts/`.
 
 ---
 
