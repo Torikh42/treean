@@ -38,7 +38,7 @@ In Docker Compose, the system uses a **Single Entry Point** pattern. Only the Ng
    | Redis 7 (redis:6379, internal)  |   | PostgreSQL 17 (postgres:5432)   |
    | - Fixed-window Lua rate limiter |   | - Source of truth for quotas    |
    | - 3s read-through event cache   |   | - Row locks & advisory locks    |
-   | - Auto-invalidated on writes    |   | - Order Idempotency-Key index   |
+   | - Auto-invalidated + JWT jti    |   | - Order Idempotency-Key index   |
    +---------------------------------+   +---------------------------------+
 ```
 
@@ -48,7 +48,7 @@ In Docker Compose, the system uses a **Single Entry Point** pattern. Only the Ng
 | :--- | :--- | :--- |
 | **Nginx Edge (`frontend/nginx.conf`)** | Serves the React web app and routes API calls from the same origin (`http://localhost:5173/api/...`). This avoids browser CORS preflight overhead and keeps backend ports hidden from the host. | Entry point for traffic (`restart: unless-stopped`). |
 | **Go API (`cmd/api`)** | Validates inputs, enforces role access (`ORGANIZER` vs `BUYER`), orchestrates database locks, and sweeps expired unpaid orders every 5 seconds. | Health check (`/health`) reports `503` if PostgreSQL is unreachable. |
-| **Redis 7 (`internal/platform/redis`, `events/cache.go`)** | Speeds up public event catalog reads (`3s` cache) and enforces per-user and per-IP rate limits using atomic Lua scripts. | **Fail-Open**: if Redis is down, slow (`> 500ms`), or `REDIS_URL` is empty, the API logs a warning and continues serving traffic directly from PostgreSQL. |
+| **Redis 7 (`internal/platform/redis`, `events/cache.go`, `auth/blacklist.go`)** | Speeds up public event catalog reads (`3s` cache), enforces per-user/per-IP Lua rate limits + PoW nonces, and stores logged-out JWT `jti` revocations until expiry. | **Fail-Open**: if Redis is down, slow (`> 500ms`), or `REDIS_URL` is empty, the API logs a warning and continues serving traffic directly from PostgreSQL. |
 | **PostgreSQL 17 (`internal/platform/postgres`, `modules/*/repo*.go`)** | Single source of truth for users, ticket inventory, orders, idempotency keys, and payment webhook logs. | **Fail-Closed**: ticket bookings and webhook settlements never proceed without ACID transaction guarantees. |
 
 ---
@@ -254,7 +254,7 @@ Seeded event:
 
 Protected endpoints authenticate callers exclusively via HS256 Bearer JWT tokens ([`internal/platform/middleware/auth.go`](internal/platform/middleware/auth.go), [`internal/modules/auth/jwt.go`](internal/modules/auth/jwt.go)):
 
-- **Bearer JWT:** Sign up via `POST /api/v1/auth/register` or sign in via `POST /api/v1/auth/login` and send `Authorization: Bearer <access_token>`. On page reload, the web app validates stored tokens against `GET /api/v1/auth/me`.
+- **Bearer JWT:** Sign up via `POST /api/v1/auth/register` or sign in via `POST /api/v1/auth/login` and send `Authorization: Bearer <access_token>` (each token embeds a unique `jti`). On page reload, the web app validates stored tokens against `GET /api/v1/auth/me`. Clicking **Logout** calls `POST /api/v1/auth/logout`, which writes `auth:blacklist:<jti>` to Redis with TTL equal to the remaining token lifetime (failing open if Redis is unavailable).
 
 ---
 
@@ -284,7 +284,8 @@ All routes are available through the Nginx entry point at `http://localhost:5173
 | `GET` | `/openapi.json` | Public | Generated OpenAPI 3.1 JSON specification |
 | `POST` | `/api/v1/auth/register` | Public | Register `ORGANIZER` or `BUYER` account and return JWT (`201`, soft IP PoW `403 CHALLENGE_REQUIRED`, hard IP `429`) |
 | `POST` | `/api/v1/auth/login` | Public | Authenticate email/password and return JWT (`200`, email-hash + failed-attempt guard, soft IP PoW `403`, hard IP `429`) |
-| `GET` | `/api/v1/auth/me` | Authenticated | Return caller profile (`200`, or `401` if token is invalid or user was deleted) |
+| `GET` | `/api/v1/auth/me` | Authenticated | Return caller profile (`200`, or `401` if token is invalid, revoked, or user was deleted) |
+| `POST` | `/api/v1/auth/logout` | Authenticated | Revoke caller's current JWT (`auth:blacklist:<jti>`) in Redis until natural expiry (`200 {"revoked":true}`) |
 | `POST` | `/api/v1/events` | `ORGANIZER` | Create event with 2 to 10 ticket tiers atomically (`201`, invalidates event cache) |
 | `GET` | `/api/v1/events` | Public | List public events with live remaining quota (`200`, `3s` Redis read-through cache) |
 | `GET` | `/api/v1/organizer/events` | `ORGANIZER` | List events owned by the authenticated organizer (`200`, always reads PostgreSQL) |
