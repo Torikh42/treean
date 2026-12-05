@@ -3,8 +3,8 @@
 import { queryOptions, type UseMutationOptions } from '@tanstack/react-query';
 
 import { client } from '../client.gen';
-import { cancelOrder, createEvent, createOrder, deleteEvent, getEvent, getMe, getOrder, listEvents, listMyOrders, listOrganizerEvents, loginUser, type Options, paymentWebhook, payOrderDemo, registerUser, updateEvent } from '../sdk.gen';
-import type { CancelOrderData, CancelOrderError, CancelOrderResponse, CreateEventData, CreateEventError, CreateEventResponse, CreateOrderData, CreateOrderError, CreateOrderResponse, DeleteEventData, DeleteEventError, DeleteEventResponse, GetEventData, GetEventError, GetEventResponse, GetMeData, GetMeError, GetMeResponse, GetOrderData, GetOrderError, GetOrderResponse, ListEventsData, ListEventsError, ListEventsResponse, ListMyOrdersData, ListMyOrdersError, ListMyOrdersResponse, ListOrganizerEventsData, ListOrganizerEventsError, ListOrganizerEventsResponse, LoginUserData, LoginUserError, LoginUserResponse, PaymentWebhookData, PaymentWebhookError, PaymentWebhookResponse, PayOrderDemoData, PayOrderDemoError, PayOrderDemoResponse, RegisterUserData, RegisterUserError, RegisterUserResponse, UpdateEventData, UpdateEventError, UpdateEventResponse } from '../types.gen';
+import { cancelOrder, createEvent, createOrder, deleteEvent, getEvent, getMe, getOrder, listEvents, listMyOrders, listOrganizerEvents, loginUser, logoutUser, type Options, paymentWebhook, payOrderDemo, registerUser, updateEvent } from '../sdk.gen';
+import type { CancelOrderData, CancelOrderError, CancelOrderResponse, CreateEventData, CreateEventError, CreateEventResponse, CreateOrderData, CreateOrderError, CreateOrderResponse, DeleteEventData, DeleteEventError, DeleteEventResponse, GetEventData, GetEventError, GetEventResponse, GetMeData, GetMeError, GetMeResponse, GetOrderData, GetOrderError, GetOrderResponse, ListEventsData, ListEventsError, ListEventsResponse, ListMyOrdersData, ListMyOrdersError, ListMyOrdersResponse, ListOrganizerEventsData, ListOrganizerEventsError, ListOrganizerEventsResponse, LoginUserData, LoginUserError, LoginUserResponse, LogoutUserData, LogoutUserError, LogoutUserResponse, PaymentWebhookData, PaymentWebhookError, PaymentWebhookResponse, PayOrderDemoData, PayOrderDemoError, PayOrderDemoResponse, RegisterUserData, RegisterUserError, RegisterUserResponse, UpdateEventData, UpdateEventError, UpdateEventResponse } from '../types.gen';
 
 /**
  * Login with email and password to receive a Bearer JWT
@@ -13,6 +13,23 @@ export const loginUserMutation = (options?: Partial<Options<LoginUserData>>): Us
     const mutationOptions: UseMutationOptions<LoginUserResponse, LoginUserError, Options<LoginUserData>> = {
         mutationFn: async (fnOptions) => {
             const { data } = await loginUser({
+                ...options,
+                ...fnOptions,
+                throwOnError: true
+            });
+            return data;
+        }
+    };
+    return mutationOptions;
+};
+
+/**
+ * Revoke the current Bearer JWT until its natural expiration
+ */
+export const logoutUserMutation = (options?: Partial<Options<LogoutUserData>>): UseMutationOptions<LogoutUserResponse, LogoutUserError, Options<LogoutUserData>> => {
+    const mutationOptions: UseMutationOptions<LogoutUserResponse, LogoutUserError, Options<LogoutUserData>> = {
+        mutationFn: async (fnOptions) => {
+            const { data } = await logoutUser({
                 ...options,
                 ...fnOptions,
                 throwOnError: true

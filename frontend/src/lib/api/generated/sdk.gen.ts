@@ -2,7 +2,7 @@
 
 import type { Client, ClientMeta, Options as Options2, RequestResult, TDataShape } from './client';
 import { client } from './client.gen';
-import type { CancelOrderData, CancelOrderErrors, CancelOrderResponses, CreateEventData, CreateEventErrors, CreateEventResponses, CreateOrderData, CreateOrderErrors, CreateOrderResponses, DeleteEventData, DeleteEventErrors, DeleteEventResponses, GetEventData, GetEventErrors, GetEventResponses, GetMeData, GetMeErrors, GetMeResponses, GetOrderData, GetOrderErrors, GetOrderResponses, ListEventsData, ListEventsErrors, ListEventsResponses, ListMyOrdersData, ListMyOrdersErrors, ListMyOrdersResponses, ListOrganizerEventsData, ListOrganizerEventsErrors, ListOrganizerEventsResponses, LoginUserData, LoginUserErrors, LoginUserResponses, PaymentWebhookData, PaymentWebhookErrors, PaymentWebhookResponses, PayOrderDemoData, PayOrderDemoErrors, PayOrderDemoResponses, RegisterUserData, RegisterUserErrors, RegisterUserResponses, UpdateEventData, UpdateEventErrors, UpdateEventResponses } from './types.gen';
+import type { CancelOrderData, CancelOrderErrors, CancelOrderResponses, CreateEventData, CreateEventErrors, CreateEventResponses, CreateOrderData, CreateOrderErrors, CreateOrderResponses, DeleteEventData, DeleteEventErrors, DeleteEventResponses, GetEventData, GetEventErrors, GetEventResponses, GetMeData, GetMeErrors, GetMeResponses, GetOrderData, GetOrderErrors, GetOrderResponses, ListEventsData, ListEventsErrors, ListEventsResponses, ListMyOrdersData, ListMyOrdersErrors, ListMyOrdersResponses, ListOrganizerEventsData, ListOrganizerEventsErrors, ListOrganizerEventsResponses, LoginUserData, LoginUserErrors, LoginUserResponses, LogoutUserData, LogoutUserErrors, LogoutUserResponses, PaymentWebhookData, PaymentWebhookErrors, PaymentWebhookResponses, PayOrderDemoData, PayOrderDemoErrors, PayOrderDemoResponses, RegisterUserData, RegisterUserErrors, RegisterUserResponses, UpdateEventData, UpdateEventErrors, UpdateEventResponses } from './types.gen';
 
 export type Options<TData extends TDataShape = TDataShape, ThrowOnError extends boolean = boolean, TResponse = unknown> = Options2<TData, ThrowOnError, TResponse> & {
     /**
@@ -28,6 +28,15 @@ export const loginUser = <ThrowOnError extends boolean = false>(options: Options
         'Content-Type': 'application/json',
         ...options.headers
     }
+});
+
+/**
+ * Revoke the current Bearer JWT until its natural expiration
+ */
+export const logoutUser = <ThrowOnError extends boolean = false>(options?: Options<LogoutUserData, ThrowOnError>): RequestResult<LogoutUserResponses, LogoutUserErrors, ThrowOnError> => (options?.client ?? client).post<LogoutUserResponses, LogoutUserErrors, ThrowOnError>({
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/api/v1/auth/logout',
+    ...options
 });
 
 /**

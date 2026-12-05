@@ -38,6 +38,11 @@ export const zLoginBody = z.object({
     password: z.string().min(1)
 });
 
+export const zLogoutOutputBody = z.object({
+    $schema: z.url().readonly().optional(),
+    revoked: z.boolean()
+});
+
 export const zOrderItem = z.object({
     id: z.string(),
     order_id: z.string(),
@@ -271,6 +276,10 @@ export const zLoginBodyWritable = z.object({
     password: z.string().min(1)
 });
 
+export const zLogoutOutputBodyWritable = z.object({
+    revoked: z.boolean()
+});
+
 export const zOrderWritable = z.object({
     buyer_id: z.string(),
     cancelled_at: z.iso.datetime().optional(),
@@ -340,6 +349,11 @@ export const zLoginUserBody = zLoginBodyWritable;
  * OK
  */
 export const zLoginUserResponse = zAuthResult;
+
+/**
+ * OK
+ */
+export const zLogoutUserResponse = zLogoutOutputBody;
 
 /**
  * OK

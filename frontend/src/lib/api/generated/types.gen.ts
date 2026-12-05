@@ -103,6 +103,17 @@ export type LoginBody = {
     password: string;
 };
 
+export type LogoutOutputBody = {
+    /**
+     * A URL to the JSON Schema for this object.
+     */
+    readonly $schema?: string;
+    /**
+     * Indicates whether the caller token was accepted for revocation
+     */
+    revoked: boolean;
+};
+
 export type Order = {
     /**
      * A URL to the JSON Schema for this object.
@@ -365,6 +376,13 @@ export type LoginBodyWritable = {
     password: string;
 };
 
+export type LogoutOutputBodyWritable = {
+    /**
+     * Indicates whether the caller token was accepted for revocation
+     */
+    revoked: boolean;
+};
+
 export type OrderWritable = {
     buyer_id: string;
     cancelled_at?: string;
@@ -462,6 +480,31 @@ export type LoginUserResponses = {
 };
 
 export type LoginUserResponse = LoginUserResponses[keyof LoginUserResponses];
+
+export type LogoutUserData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/v1/auth/logout';
+};
+
+export type LogoutUserErrors = {
+    /**
+     * Error
+     */
+    default: ApiError;
+};
+
+export type LogoutUserError = LogoutUserErrors[keyof LogoutUserErrors];
+
+export type LogoutUserResponses = {
+    /**
+     * OK
+     */
+    200: LogoutOutputBody;
+};
+
+export type LogoutUserResponse = LogoutUserResponses[keyof LogoutUserResponses];
 
 export type GetMeData = {
     body?: never;

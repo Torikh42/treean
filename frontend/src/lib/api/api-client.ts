@@ -31,7 +31,11 @@ export function configureApiClient(): void {
   client.interceptors.error.use((error, response, request) => {
     if (response?.status === 401) {
       const reqUrl = request?.url ?? "";
-      if (!reqUrl.includes("/api/v1/auth/login") && !reqUrl.includes("/api/v1/webhooks/payment")) {
+      if (
+        !reqUrl.includes("/api/v1/auth/login") &&
+        !reqUrl.includes("/api/v1/auth/logout") &&
+        !reqUrl.includes("/api/v1/webhooks/payment")
+      ) {
         useAuthStore.getState().clearSession();
       }
     }

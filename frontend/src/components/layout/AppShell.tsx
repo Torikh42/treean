@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { ArrowSquareOut, ListBullets, PlusSquare, ShieldCheck, SignOut, Ticket } from "@phosphor-icons/react";
 import { toast } from "sonner";
+import { logoutUserMutation } from "@/lib/api/generated/@tanstack/react-query.gen";
 import { useHealthCheck } from "@/hooks/useHealthCheck";
 import { getActiveRole, isAuthenticated, useAuthStore } from "@/store/auth-store";
 import { BrutalButton } from "@/components/ui/BrutalButton";
@@ -22,14 +23,22 @@ export function AppShell({ children }: { children: ReactNode }) {
   const role = getActiveRole(auth);
   const authenticated = isAuthenticated(auth);
   const healthOk = health.isSuccess && health.data?.status === "ok";
+  const logoutMut = useMutation({
+    ...logoutUserMutation(),
+  });
 
-  function handleLogout() {
+  function finishLocalSignOut() {
     auth.clearSession();
     queryClient.clear();
     toast.success("Signed out");
     if (pathname.startsWith("/orders") || pathname.startsWith("/organizer")) {
       void navigate({ to: "/" });
     }
+  }
+
+  function handleLogout() {
+    if (logoutMut.isPending) return;
+    logoutMut.mutate({}, { onSettled: finishLocalSignOut });
   }
 
   return (
@@ -120,9 +129,9 @@ export function AppShell({ children }: { children: ReactNode }) {
                   <span className="max-w-[140px] truncate">{auth.user.name}</span>
                   <span className="shrink-0">({role})</span>
                 </span>
-                <BrutalButton variant="secondary" onClick={handleLogout}>
+                <BrutalButton variant="secondary" disabled={logoutMut.isPending} onClick={handleLogout}>
                   <SignOut size={16} weight="bold" />
-                  Logout
+                  {logoutMut.isPending ? "Signing out..." : "Logout"}
                 </BrutalButton>
               </>
             ) : (
